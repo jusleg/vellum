@@ -13,16 +13,19 @@ pub mod fonts;
 pub mod presets;
 pub mod sanitizer;
 
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Instant;
 
 use image::imageops::FilterType;
-use resvg::usvg::{Options, Size, Transform, Tree, fontdb};
+use resvg::usvg::{ImageHrefResolver, Options, Size, Transform, Tree, fontdb};
 use sha2::{Digest, Sha256};
 use tiny_skia::{Color, Pixmap};
 use vellum_core::dsl::ScreenDoc;
 use vellum_core::types::{AlertPin, BitDepth, RenderTarget, validate_dimensions};
-pub use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_IMAGE_BYTES};
+pub use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_CANVAS_DIM, MAX_IMAGE_BYTES};
+
+const MAX_DECODED_IMAGE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
 use crate::dither::{
     dither_luma, encode_grayscale_png, rgba_opaque_to_luma, rgba_straight_over_white_to_luma,
@@ -106,7 +109,17 @@ impl Renderer {
             });
         }
         let start = Instant::now();
-        let decoded = image::load_from_memory(raw_bytes)
+        let mut reader = image::ImageReader::new(Cursor::new(raw_bytes))
+            .with_guessed_format()
+            .map_err(|e| RenderError::ImageDecode(e.to_string()))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_CANVAS_DIM);
+        limits.max_image_height = Some(MAX_CANVAS_DIM);
+        limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC_BYTES);
+        reader.limits(limits);
+
+        let decoded = reader
+            .decode()
             .map_err(|e| RenderError::ImageDecode(e.to_string()))?;
 
         let resized = if decoded.width() == target.width && decoded.height() == target.height {
@@ -167,6 +180,11 @@ impl Renderer {
         let mut opts = Options {
             fontdb: Arc::clone(&self.fontdb),
             font_family: fonts::SANS_FAMILY.to_owned(),
+            resources_dir: None,
+            image_href_resolver: ImageHrefResolver {
+                resolve_data: Box::new(|_, _, _| None),
+                resolve_string: Box::new(|_, _| None),
+            },
             ..Options::default()
         };
         if let Some(sz) = Size::from_wh(target.width as f32, target.height as f32) {

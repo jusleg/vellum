@@ -11,6 +11,9 @@ pub const DEFAULT_WIDTH: u32 = 800;
 pub const DEFAULT_HEIGHT: u32 = 480;
 pub const MIN_CANVAS_DIM: u32 = 64;
 pub const MAX_CANVAS_DIM: u32 = 4096;
+/// Maximum total pixels per render target (4 Mi pixels; comfortably covers 1872×1404
+/// while preventing OOM from extreme 4096×4096 dithering buffers).
+pub const MAX_CANVAS_PIXELS: u64 = 4_194_304;
 
 pub const DEFAULT_REFRESH_SECS: u32 = 900;
 pub const ALERT_MAX_REFRESH_SECS: u32 = 300;

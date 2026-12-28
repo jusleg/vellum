@@ -13,14 +13,10 @@ use tower_http::trace::TraceLayer;
 use vellum_core::protocol::{DeviceLogRequest, DisplayResponse, SetupResponse, WebhookResponse};
 use vellum_core::scheduler::ScheduleSelection;
 use vellum_core::types::{
-    BitDepth, DitherMode, RenderTarget, TokenScope, normalize_mac, validate_dimensions,
-    validate_slug,
+    DitherMode, RenderTarget, TokenScope, normalize_mac, validate_dimensions, validate_slug,
 };
 use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_WEBHOOK_BYTES};
-use vellum_store::{
-    DEFAULT_DEVICE_LOG_RING_SIZE, RegisterDeviceInput, StoreError, TelemetryInput,
-    compute_content_hash,
-};
+use vellum_store::{DEFAULT_DEVICE_LOG_RING_SIZE, RegisterDeviceInput, StoreError, TelemetryInput};
 
 use crate::cache::CacheReadError;
 use crate::mcp::mcp_router;
@@ -339,13 +335,15 @@ async fn handle_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Bucket unauthenticated / invalid-slug metrics under fixed low-cardinality labels
+    // so arbitrary probing cannot cause Prometheus time-series memory exhaustion.
     if let Err(err) = validate_slug(&slug) {
-        record_webhook_metric(&state, &slug, "400");
+        record_webhook_metric(&state, "_invalid", "400");
         return json_error(StatusCode::BAD_REQUEST, &err.to_string());
     }
 
     let Some(token) = bearer_token(&headers) else {
-        record_webhook_metric(&state, &slug, "401");
+        record_webhook_metric(&state, "_unauthorized", "401");
         return json_error(StatusCode::UNAUTHORIZED, "missing Bearer token");
     };
 
@@ -358,7 +356,7 @@ async fn handle_webhook(
             StoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             _ => StatusCode::FORBIDDEN,
         };
-        record_webhook_metric(&state, &slug, status.as_str());
+        record_webhook_metric(&state, "_unauthorized", status.as_str());
         return json_error(status, "unauthorized webhook token");
     }
 
@@ -385,9 +383,9 @@ async fn handle_webhook(
         return json_error(StatusCode::BAD_REQUEST, "webhook body must be valid JSON");
     }
 
-    let existing = match state.store.get_screen_by_slug(&slug) {
-        Ok(Some(s)) => s,
-        Ok(None) => {
+    let push_res = match state.store.apply_webhook_push(&slug, data_json, now) {
+        Ok(r) => r,
+        Err(StoreError::NotFound(_)) => {
             record_webhook_metric(&state, &slug, "404");
             return json_error(StatusCode::NOT_FOUND, "screen not found");
         }
@@ -397,30 +395,10 @@ async fn handle_webhook(
         }
     };
 
-    let new_content_hash = compute_content_hash(
-        existing.kind,
-        existing.preset_name.as_deref(),
-        &existing.definition_json,
-        data_json,
-        existing.dither,
-        existing.bit_depth,
-    );
-
-    let push_res = match state
-        .store
-        .apply_webhook_push(&slug, data_json, &new_content_hash, now)
-    {
-        Ok(r) => r,
-        Err(err) => {
-            record_webhook_metric(&state, &slug, "500");
-            return store_error_response(err);
-        }
-    };
-
     let preview_target = RenderTarget {
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
-        bit_depth: BitDepth::One,
+        bit_depth: push_res.screen.bit_depth,
         dither: push_res.screen.dither,
     };
 

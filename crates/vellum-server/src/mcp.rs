@@ -194,7 +194,8 @@ fn dispatch_tool_call(
         return JsonRpcResponse::err(id, -32602, "missing params.name");
     };
     let Some(needed_scope) = required_scope_for_tool(tool_name) else {
-        record_mcp_metric(state, tool_name, "unknown");
+        // Bucket unknown tool names to prevent Prometheus label-cardinality exhaustion.
+        record_mcp_metric(state, "_unknown", "unknown");
         return JsonRpcResponse::err(id, -32602, format!("unknown tool: {tool_name}"));
     };
     if !granted_scopes.contains(&needed_scope) {
@@ -323,16 +324,8 @@ fn tool_preview_screen(state: &AppState, args: &Value) -> Result<Value, String> 
     let kind_str = required_str(args, "kind")?;
     let kind = ScreenKind::parse(kind_str)
         .ok_or_else(|| format!("invalid kind '{kind_str}': expected dsl|svg|image|preset"))?;
-    let width = args
-        .get("width")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(DEFAULT_WIDTH);
-    let height = args
-        .get("height")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(DEFAULT_HEIGHT);
+    let width = parse_opt_u32(args.get("width"), "width")?.unwrap_or(DEFAULT_WIDTH);
+    let height = parse_opt_u32(args.get("height"), "height")?.unwrap_or(DEFAULT_HEIGHT);
     validate_dimensions(width, height).map_err(|e| e.to_string())?;
 
     let dither = parse_dither(args.get("dither"), default_dither_for_kind(kind))?;
@@ -429,7 +422,12 @@ fn tool_upsert_screen(state: &AppState, args: &Value, now: DateTime<Utc>) -> Res
         .map_err(store_err)?;
     state
         .store
-        .update_default_rendered_hash(&screen.id, &png.sha256, now)
+        .update_default_rendered_hash_if_content_matches(
+            &screen.id,
+            &screen.content_hash,
+            &png.sha256,
+            now,
+        )
         .map_err(store_err)?;
 
     Ok(png_tool_result(
@@ -518,6 +516,7 @@ fn tool_delete_screen(state: &AppState, args: &Value) -> Result<Value, String> {
     let slug = required_str(args, "slug")?;
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
     state.store.delete_screen(slug, force).map_err(store_err)?;
+    state.refresh_active_alert_metrics(Utc::now());
     Ok(text_json_result(&json!({
         "deleted": slug,
         "force": force,
@@ -545,10 +544,18 @@ fn tool_pin_alert(state: &AppState, args: &Value, now: DateTime<Utc>) -> Result<
         .get("screen_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let expires_at = args
-        .get("ttl_minutes")
-        .and_then(Value::as_i64)
-        .map(|mins| now + Duration::minutes(mins.max(1)));
+    let expires_at = match args.get("ttl_minutes") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let mins = v
+                .as_i64()
+                .ok_or_else(|| "ttl_minutes must be an integer between 1 and 525600".to_owned())?;
+            if !(1..=525_600).contains(&mins) {
+                return Err("ttl_minutes must be between 1 and 525600 (1 year)".to_owned());
+            }
+            Some(now + Duration::minutes(mins))
+        }
+    };
 
     let pin = state
         .store
@@ -613,11 +620,14 @@ fn tool_set_playlist(state: &AppState, args: &Value, now: DateTime<Utc>) -> Resu
             .unwrap_or(true);
         let start_hour = parse_opt_u8(entry.get("start_hour"))?;
         let end_hour = parse_opt_u8(entry.get("end_hour"))?;
-        let days_mask = entry
-            .get("days_mask")
-            .and_then(Value::as_u64)
-            .map(|v| (v as u8) & DAYS_MASK_ALL)
-            .unwrap_or(DAYS_MASK_ALL);
+        let days_mask = match entry.get("days_mask") {
+            None | Some(Value::Null) => DAYS_MASK_ALL,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|&n| n <= DAYS_MASK_ALL)
+                .ok_or_else(|| "days_mask must be an integer in 0..=127".to_owned())?,
+        };
 
         items.push(SetPlaylistItemInput {
             screen_id,
@@ -638,14 +648,19 @@ fn tool_set_playlist(state: &AppState, args: &Value, now: DateTime<Utc>) -> Resu
             None
         };
 
-    let quiet_refresh_secs = args
-        .get("quiet_refresh_secs")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32);
-    let default_refresh_secs = args
-        .get("default_refresh_secs")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32);
+    let quiet_refresh_secs = parse_opt_u32(args.get("quiet_refresh_secs"), "quiet_refresh_secs")?;
+    if let Some(secs) = quiet_refresh_secs
+        && secs < 60
+    {
+        return Err("quiet_refresh_secs must be >= 60".to_owned());
+    }
+    let default_refresh_secs =
+        parse_opt_u32(args.get("default_refresh_secs"), "default_refresh_secs")?;
+    if let Some(secs) = default_refresh_secs
+        && secs < 60
+    {
+        return Err("default_refresh_secs must be >= 60".to_owned());
+    }
 
     let updated = state
         .store
@@ -781,7 +796,9 @@ fn serialize_definition_arg(kind: ScreenKind, args: &Value) -> Result<String, St
                 .get("definition")
                 .and_then(|v| v.as_str().or_else(|| v.get("svg").and_then(Value::as_str)))
                 .ok_or_else(|| "missing SVG 'definition'".to_owned())?;
-            serde_json::to_string(&json!({ "svg": svg })).map_err(|e| e.to_string())
+            // Persist sanitized SVG so untrusted markup never rests unsanitized in SQLite.
+            let clean = vellum_render::sanitizer::sanitize_svg(svg).map_err(|e| e.to_string())?;
+            serde_json::to_string(&json!({ "svg": clean })).map_err(|e| e.to_string())
         }
         ScreenKind::Image => {
             let b64 = args
@@ -834,9 +851,21 @@ fn parse_bit_depth(val: Option<&Value>, default: BitDepth) -> Result<BitDepth, S
             let n = v
                 .as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                .and_then(|raw| u8::try_from(raw).ok())
                 .ok_or_else(|| "bit_depth must be 1 or 2".to_owned())?;
-            BitDepth::from_u8(n as u8).map_err(|e| e.to_string())
+            BitDepth::from_u8(n).map_err(|e| e.to_string())
         }
+    }
+}
+
+fn parse_opt_u32(val: Option<&Value>, field: &str) -> Result<Option<u32>, String> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("'{field}' must be a non-negative 32-bit integer")),
     }
 }
 

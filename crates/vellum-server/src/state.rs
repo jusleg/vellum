@@ -116,6 +116,14 @@ impl AppState {
             target.bit_depth,
         )? && self.cache.exists_hash(&cached.png_hash)
         {
+            if update_default_hash {
+                self.store.update_default_rendered_hash_if_content_matches(
+                    &screen.id,
+                    &screen.content_hash,
+                    &cached.png_hash,
+                    now,
+                )?;
+            }
             return Ok((format!("{}.png", cached.png_hash), 0));
         }
 
@@ -131,8 +139,12 @@ impl AppState {
             now,
         )?;
         if update_default_hash {
-            self.store
-                .update_default_rendered_hash(&screen.id, &png.sha256, now)?;
+            self.store.update_default_rendered_hash_if_content_matches(
+                &screen.id,
+                &screen.content_hash,
+                &png.sha256,
+                now,
+            )?;
         }
         Ok((filename, png.render_ms))
     }
