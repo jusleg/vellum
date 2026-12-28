@@ -1,0 +1,15 @@
+{
+  "severity": "critical",
+  "key": "webhook:homelab-command",
+  "scope": "GLOBAL",
+  "title": "PRIMARY GATEWAY UNREACHABLE",
+  "message": "Health probes for Edge Reverse Proxy failed 3 consecutive checks from the local monitor. Downstream services remain running on internal VLANs.",
+  "triggered_at": "2026-01-15 08:25 UTC",
+  "expires_at": "2026-01-15 14:25 UTC",
+  "bullets": [
+    "Failed check: HTTPS 502 from gateway-01 (3/3 probes failed).",
+    "Auto-alert source: webhook:homelab-command (down_count = 1).",
+    "Action: inspect reverse-proxy logs and upstream TLS certificates.",
+    "This pin clears automatically when down_count returns to 0."
+  ]
+}

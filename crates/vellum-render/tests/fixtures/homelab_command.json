@@ -1,0 +1,72 @@
+{
+  "eyebrow": "HOMELAB COMMAND",
+  "headline": "ALL SYSTEMS NOMINAL",
+  "down_count": 0,
+  "updated_at": "2026-01-15 08:30 UTC",
+  "badges": [
+    { "value": "6/6", "label": "SERVICES", "inverted": true },
+    { "value": "24", "label": "CTRS" },
+    { "value": "44°C", "label": "NODE-01" },
+    { "value": "51°C", "label": "NODE-02" }
+  ],
+  "services": [
+    {
+      "label": "Edge Reverse Proxy",
+      "up": true,
+      "beats": [true, true, true, true, true, true, true, true, true, true, true, true],
+      "ping_ms": 4,
+      "uptime_pct": 100.0
+    },
+    {
+      "label": "Identity Provider",
+      "up": true,
+      "beats": [true, true, true, true, true, true, true, true, true, true, true, true],
+      "ping_ms": 11,
+      "uptime_pct": 99.98
+    },
+    {
+      "label": "Metrics Collector",
+      "up": true,
+      "beats": [true, true, true, true, true, true, false, true, true, true, true, true],
+      "ping_ms": 15,
+      "uptime_pct": 99.62
+    },
+    {
+      "label": "Media Library",
+      "up": true,
+      "beats": [true, true, true, true, true, true, true, true, true, true, true, true],
+      "ping_ms": 9,
+      "uptime_pct": 99.95
+    },
+    {
+      "label": "Home Automation",
+      "up": true,
+      "beats": [true, true, true, true, true, true, true, true, true, true, true, true],
+      "ping_ms": 7,
+      "uptime_pct": 100.0
+    },
+    {
+      "label": "Offsite Backup",
+      "up": true,
+      "beats": [true, true, true, false, true, true, true, true, true, true, true, true],
+      "ping_ms": 28,
+      "uptime_pct": 99.40
+    }
+  ],
+  "hosts": [
+    {
+      "title": "node-01",
+      "meta": "4c · 16G · 44°C",
+      "cpu_pct": 24,
+      "ram_pct": 51,
+      "disk_pct": 38
+    },
+    {
+      "title": "node-02",
+      "meta": "8c · 32G · 51°C",
+      "cpu_pct": 46,
+      "ram_pct": 68,
+      "disk_pct": 59
+    }
+  ]
+}

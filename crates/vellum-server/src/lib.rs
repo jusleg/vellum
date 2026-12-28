@@ -1,0 +1,9 @@
+//! Vellum HTTP server library: TRMNL device API, scoped webhooks, dedicated
+//! Prometheus `/metrics` listener, and Open-Meteo background weather poller.
+
+pub mod cache;
+pub mod config;
+pub mod metrics;
+pub mod routes;
+pub mod state;
+pub mod weather;

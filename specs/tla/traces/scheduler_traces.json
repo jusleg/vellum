@@ -1,0 +1,269 @@
+{
+  "spec": "specs/tla/Scheduler.tla",
+  "version": 1,
+  "traces": [
+    {
+      "name": "alert_preemption_and_cursor_preservation",
+      "invariants": ["INV-FW-01", "INV-SCHED-01", "INV-SCHED-02", "INV-SCHED-06"],
+      "device_id": "dev-1",
+      "default_refresh_secs": 900,
+      "quiet_start_hour": 22,
+      "quiet_end_hour": 6,
+      "quiet_refresh_secs": 3600,
+      "playlist_items": [
+        { "id": "item-0", "screen_id": "screen-0", "position": 0, "enabled": true, "start_hour": null, "end_hour": null, "days_mask": 127 },
+        { "id": "item-1", "screen_id": "screen-1", "position": 1, "enabled": true, "start_hour": null, "end_hour": null, "days_mask": 127 }
+      ],
+      "steps": [
+        {
+          "action": "Wake",
+          "now_rfc3339": "2026-06-15T12:00:00Z",
+          "cursor_before": 0,
+          "alerts": [],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-0" },
+          "expected_cursor_after": 1,
+          "expected_refresh_rate": 900
+        },
+        {
+          "action": "WakeAfterPinAlert",
+          "now_rfc3339": "2026-06-15T12:15:00Z",
+          "cursor_before": 1,
+          "alerts": [
+            { "id": "alert-warn-dev", "device_id": "dev-1", "key": "k-warn", "severity": "warn", "created_at": "2026-06-15T12:10:00Z", "expires_at": null, "cleared_at": null }
+          ],
+          "expected_state": "AlertOverride",
+          "expected_selection": { "kind": "alert", "id": "alert-warn-dev" },
+          "expected_cursor_after": 1,
+          "expected_refresh_rate": 300
+        },
+        {
+          "action": "WakeStillAlerted",
+          "now_rfc3339": "2026-06-15T12:20:00Z",
+          "cursor_before": 1,
+          "alerts": [
+            { "id": "alert-warn-dev", "device_id": "dev-1", "key": "k-warn", "severity": "warn", "created_at": "2026-06-15T12:10:00Z", "expires_at": null, "cleared_at": null }
+          ],
+          "expected_state": "AlertOverride",
+          "expected_selection": { "kind": "alert", "id": "alert-warn-dev" },
+          "expected_cursor_after": 1,
+          "expected_refresh_rate": 300
+        },
+        {
+          "action": "WakeAfterClearAlert",
+          "now_rfc3339": "2026-06-15T12:25:00Z",
+          "cursor_before": 1,
+          "alerts": [
+            { "id": "alert-warn-dev", "device_id": "dev-1", "key": "k-warn", "severity": "warn", "created_at": "2026-06-15T12:10:00Z", "expires_at": null, "cleared_at": "2026-06-15T12:22:00Z" }
+          ],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-1" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 900
+        }
+      ]
+    },
+    {
+      "name": "alert_tie_breaking_severity_and_scope",
+      "invariants": ["INV-FW-01", "INV-SCHED-01", "INV-SCHED-02", "INV-SCHED-03"],
+      "device_id": "dev-1",
+      "default_refresh_secs": 900,
+      "quiet_start_hour": 22,
+      "quiet_end_hour": 6,
+      "quiet_refresh_secs": 3600,
+      "playlist_items": [
+        { "id": "item-0", "screen_id": "screen-0", "position": 0, "enabled": true, "start_hour": null, "end_hour": null, "days_mask": 127 }
+      ],
+      "steps": [
+        {
+          "action": "WakeCritGlobalBeatsNewerWarnDev",
+          "now_rfc3339": "2026-06-15T12:00:00Z",
+          "cursor_before": 0,
+          "alerts": [
+            { "id": "alert-warn-dev", "device_id": "dev-1", "key": "k-warn", "severity": "warn", "created_at": "2026-06-15T11:59:00Z", "expires_at": null, "cleared_at": null },
+            { "id": "alert-crit-global", "device_id": null, "key": "k-crit-g", "severity": "critical", "created_at": "2026-06-15T11:00:00Z", "expires_at": null, "cleared_at": null }
+          ],
+          "expected_state": "AlertOverride",
+          "expected_selection": { "kind": "alert", "id": "alert-crit-global" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 300
+        },
+        {
+          "action": "WakeCritDevBeatsNewerCritGlobal",
+          "now_rfc3339": "2026-06-15T12:05:00Z",
+          "cursor_before": 0,
+          "alerts": [
+            { "id": "alert-warn-dev", "device_id": "dev-1", "key": "k-warn", "severity": "warn", "created_at": "2026-06-15T11:59:00Z", "expires_at": null, "cleared_at": null },
+            { "id": "alert-crit-global", "device_id": null, "key": "k-crit-g", "severity": "critical", "created_at": "2026-06-15T11:50:00Z", "expires_at": null, "cleared_at": null },
+            { "id": "alert-crit-dev", "device_id": "dev-1", "key": "k-crit-d", "severity": "critical", "created_at": "2026-06-15T10:00:00Z", "expires_at": null, "cleared_at": null }
+          ],
+          "expected_state": "AlertOverride",
+          "expected_selection": { "kind": "alert", "id": "alert-crit-dev" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 300
+        },
+        {
+          "action": "WakeRecencyAndIdTieBreak",
+          "now_rfc3339": "2026-06-15T12:10:00Z",
+          "cursor_before": 0,
+          "alerts": [
+            { "id": "alert-a", "device_id": null, "key": "k-a", "severity": "critical", "created_at": "2026-06-15T11:30:00Z", "expires_at": null, "cleared_at": null },
+            { "id": "alert-z", "device_id": null, "key": "k-z", "severity": "critical", "created_at": "2026-06-15T11:30:00Z", "expires_at": null, "cleared_at": null }
+          ],
+          "expected_state": "AlertOverride",
+          "expected_selection": { "kind": "alert", "id": "alert-z" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 300
+        }
+      ]
+    },
+    {
+      "name": "midnight_wrap_quiet_hours_and_windows",
+      "invariants": ["INV-FW-01", "INV-SCHED-04"],
+      "device_id": "dev-1",
+      "default_refresh_secs": 900,
+      "quiet_start_hour": 22,
+      "quiet_end_hour": 6,
+      "quiet_refresh_secs": 3600,
+      "playlist_items": [
+        { "id": "item-day", "screen_id": "screen-day", "position": 0, "enabled": true, "start_hour": 8, "end_hour": 20, "days_mask": 127 },
+        { "id": "item-night", "screen_id": "screen-night", "position": 1, "enabled": true, "start_hour": 22, "end_hour": 6, "days_mask": 127 }
+      ],
+      "steps": [
+        {
+          "action": "WakeDaytime",
+          "now_rfc3339": "2026-06-15T12:00:00Z",
+          "cursor_before": 0,
+          "alerts": [],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-day" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 900
+        },
+        {
+          "action": "WakeGapFallbackAllEnabled",
+          "now_rfc3339": "2026-06-15T21:00:00Z",
+          "cursor_before": 0,
+          "alerts": [],
+          "expected_state": "FallbackAllEnabled",
+          "expected_selection": { "kind": "screen", "id": "screen-day" },
+          "expected_cursor_after": 1,
+          "expected_refresh_rate": 900
+        },
+        {
+          "action": "WakeNightBeforeMidnight",
+          "now_rfc3339": "2026-06-15T22:00:00Z",
+          "cursor_before": 1,
+          "alerts": [],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-night" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 3600
+        },
+        {
+          "action": "WakeNightAfterMidnight",
+          "now_rfc3339": "2026-06-16T05:00:00Z",
+          "cursor_before": 0,
+          "alerts": [],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-night" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 3600
+        },
+        {
+          "action": "WakeQuietEndBoundaryExclusive",
+          "now_rfc3339": "2026-06-16T06:00:00Z",
+          "cursor_before": 0,
+          "alerts": [],
+          "expected_state": "FallbackAllEnabled",
+          "expected_selection": { "kind": "screen", "id": "screen-day" },
+          "expected_cursor_after": 1,
+          "expected_refresh_rate": 900
+        }
+      ]
+    },
+    {
+      "name": "round_robin_rotation_and_expiry",
+      "invariants": ["INV-FW-01", "INV-SCHED-01", "INV-SCHED-02", "INV-SCHED-06"],
+      "device_id": "dev-1",
+      "default_refresh_secs": 240,
+      "quiet_start_hour": null,
+      "quiet_end_hour": null,
+      "quiet_refresh_secs": 3600,
+      "playlist_items": [
+        { "id": "item-0", "screen_id": "screen-0", "position": 0, "enabled": true, "start_hour": null, "end_hour": null, "days_mask": 127 },
+        { "id": "item-1", "screen_id": "screen-1", "position": 1, "enabled": true, "start_hour": null, "end_hour": null, "days_mask": 127 }
+      ],
+      "steps": [
+        {
+          "action": "WakeShortDefaultAlertCap",
+          "now_rfc3339": "2026-06-15T12:00:00Z",
+          "cursor_before": 0,
+          "alerts": [
+            { "id": "alert-expiring", "device_id": null, "key": "k-exp", "severity": "warn", "created_at": "2026-06-15T11:55:00Z", "expires_at": "2026-06-15T12:05:00Z", "cleared_at": null }
+          ],
+          "expected_state": "AlertOverride",
+          "expected_selection": { "kind": "alert", "id": "alert-expiring" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 240
+        },
+        {
+          "action": "WakeExactExpiryServesScreen0",
+          "now_rfc3339": "2026-06-15T12:05:00Z",
+          "cursor_before": 0,
+          "alerts": [
+            { "id": "alert-expiring", "device_id": null, "key": "k-exp", "severity": "warn", "created_at": "2026-06-15T11:55:00Z", "expires_at": "2026-06-15T12:05:00Z", "cleared_at": null }
+          ],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-0" },
+          "expected_cursor_after": 1,
+          "expected_refresh_rate": 240
+        },
+        {
+          "action": "WakeRotatesToScreen1",
+          "now_rfc3339": "2026-06-15T12:09:00Z",
+          "cursor_before": 1,
+          "alerts": [],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-1" },
+          "expected_cursor_after": 0,
+          "expected_refresh_rate": 240
+        },
+        {
+          "action": "WakeWrapsToScreen0",
+          "now_rfc3339": "2026-06-15T12:13:00Z",
+          "cursor_before": 0,
+          "alerts": [],
+          "expected_state": "EligibleWindow",
+          "expected_selection": { "kind": "screen", "id": "screen-0" },
+          "expected_cursor_after": 1,
+          "expected_refresh_rate": 240
+        }
+      ]
+    },
+    {
+      "name": "empty_playlist_ephemeral_fallback",
+      "invariants": ["INV-FW-01", "INV-SCHED-04"],
+      "device_id": "dev-1",
+      "default_refresh_secs": 900,
+      "quiet_start_hour": 22,
+      "quiet_end_hour": 6,
+      "quiet_refresh_secs": 3600,
+      "playlist_items": [
+        { "id": "item-disabled", "screen_id": "screen-0", "position": 0, "enabled": false, "start_hour": null, "end_hour": null, "days_mask": 127 }
+      ],
+      "steps": [
+        {
+          "action": "WakeEmptyPreservesCursor",
+          "now_rfc3339": "2026-06-15T23:00:00Z",
+          "cursor_before": 2,
+          "alerts": [],
+          "expected_state": "FallbackEmpty",
+          "expected_selection": { "kind": "empty" },
+          "expected_cursor_after": 2,
+          "expected_refresh_rate": 3600
+        }
+      ]
+    }
+  ]
+}
