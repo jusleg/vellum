@@ -1,4 +1,7 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use tokio::net::TcpListener;
@@ -12,8 +15,55 @@ use vellum_server::state::AppState;
 use vellum_server::weather::spawn_weather_poller;
 use vellum_store::Store;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("vellum-server {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--healthcheck") => {
+            if run_healthcheck() {
+                return Ok(());
+            }
+            std::process::exit(1);
+        }
+        _ => {}
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_server())
+}
+
+/// Self-contained HTTP `/up` probe so minimal distroless containers do not need `curl` or `/bin/sh`.
+fn run_healthcheck() -> bool {
+    let port = std::env::var("VELLUM_BIND_ADDR")
+        .ok()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .map(|a| a.port())
+        .unwrap_or(2300);
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&target, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if stream
+        .write_all(b"GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+async fn run_server() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()

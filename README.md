@@ -2,9 +2,9 @@
 
 **An ultra-lightweight, AI-native TRMNL BYOS e-ink server written in Rust.**
 
-Vellum replaces browser-based TRMNL servers (~750 MiB across Ruby, headless Chromium, PostgreSQL, and Valkey) with a **single ~10–15 MiB static Rust binary** backed by SQLite, a pure-Rust SVG/dither renderer, a built-in **MCP server** for AI agents, **generic OIDC** auth, and native **Prometheus** device telemetry.
+Vellum replaces browser-based TRMNL servers (~750 MiB across Ruby, headless Chromium, PostgreSQL, and Valkey) with a **single stripped Rust binary** (`~8.6 MiB` container memory / `~19 MiB` `VmRSS`, `58.7 MB` distroless image) backed by SQLite WAL, a pure-Rust SVG/dither renderer, a built-in **MCP server** for AI agents, **generic OIDC** auth, and native **Prometheus** device telemetry.
 
-> **Status (Phase 1–3 complete):** Core TRMNL BYOS protocol (`/api/setup`, `/api/display`, `/api/log`, `/screens/:hash.png`), SQLite WAL persistence, pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms` in `--release`), Smart Scheduler (`proptest` + `stateright` + TLA+ `Scheduler.tla`), scoped webhooks, Open-Meteo poller, dedicated internal Prometheus `/metrics`, built-in Streamable HTTP `/mcp` server (all 12 AI tools), generic OIDC (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), and pure-Rust `askama` + HTMX operational Admin UI are implemented and verified end-to-end (including against a local Pocket ID container). Next up: Phase 4 (Docker multi-arch image, Proxmox LXC script, and standalone `skills/vellum/` end-user skill).
+> **Status:** Core TRMNL BYOS protocol (`/api/setup`, `/api/display`, `/api/log`, `/screens/:hash.png`), SQLite WAL persistence, pure-Rust multi-resolution e-ink renderer (`~6–7 ms`), Smart Scheduler, scoped webhooks, Open-Meteo weather poller, dedicated Prometheus `/metrics`, built-in Streamable HTTP `/mcp` server (12 AI tools + OAuth 2.1 PKCE with granular permission consent), generic OIDC (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), pure-Rust Admin UI, distroless Docker image (`58.8 MB`, `~8.5 MiB` container memory), Proxmox LXC installer, Grafana dashboard, and standalone `skills/vellum/` operator skill are implemented. Prebuilt GHCR images and GitHub Release binaries publish automatically on tagged releases (`v*`).
 
 ## Highlights
 
@@ -12,7 +12,7 @@ Vellum replaces browser-based TRMNL servers (~750 MiB across Ruby, headless Chro
 - **Three rendering modes:**
   1. **Typed E-Ink Component DSL** (JSON → SVG → crisp monochrome PNG) for dashboards with guaranteed layout bounds.
   2. **Sanitized Raw SVG Passthrough** for AI-drawn diagrams, maps, and vector illustrations.
-  3. **Raster Image Passthrough** (PNG/JPEG/WebP → Atkinson 2-bit dithered e-ink PNG).
+  3. **Raster Image Passthrough** (PNG/JPEG/WebP → 1-bit or 2-bit e-ink PNG across 4 dithering modes).
 - **Drop-in TRMNL OG protocol:** `GET /api/setup`, `GET /api/display`, `POST /api/log`, `GET /screens/:hash.png` — works with existing TRMNL OG / ESP32-S3 DIY devices with zero firmware changes (OTA firmware push permanently disabled by design).
 - **MCP-first for AI agents (`/mcp`):** Compose screens, dry-run preview PNGs, push data, pin urgent outage alerts, adjust playlists, and undo/rollback revisions safely.
 - **Smart Scheduler:** Automatic alert pinning on outages/low battery, time-of-day screen windows, and quiet-hours adaptive refresh rates to extend battery life.
@@ -32,11 +32,41 @@ crates/
   vellum-server/   Axum HTTP server: TRMNL API, webhooks, OIDC, /mcp, /metrics, embedded UI
 ```
 
-## Quickstart (Local Dev)
+## Quickstart
+
+### Docker Compose (Recommended)
 
 ```sh
-cp .env.example .env
-cargo run -p vellum-server
+cp deploy/compose.example.yaml compose.yaml
+# Set OIDC_CLIENT_ID / OIDC_CLIENT_SECRET in .env and edit URLs in compose.yaml.
+# Before the first tagged release (`v*`), uncomment the `build:` block in compose.yaml
+# (and comment `image:`) to build locally from source.
+docker compose up -d
+curl -fsS http://127.0.0.1:2300/up
+```
+
+### Proxmox VE LXC
+
+Run on a Proxmox VE host as `root` (pass `VELLUM_BINARY_PATH=/path/to/vellum-server` if installing from a locally built Linux binary before a tagged release):
+
+```sh
+CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm ./deploy/proxmox-lxc.sh
+```
+
+### End-User AI Agent Skill (`skills/vellum/`)
+
+Install the self-contained operator skill into your AI coding/homelab agent (bundles the Proxmox LXC script and Grafana dashboard with zero repository dependencies):
+
+```sh
+cp -R skills/vellum ~/.agents/skills/vellum
+```
+
+### Local Development
+
+`vellum-server` reads process environment variables directly (it does not load `.env` automatically). For localhost-only development with OIDC disabled:
+
+```sh
+VELLUM_BIND_ADDR=127.0.0.1:2300 VELLUM_AUTH_MODE=none cargo run -p vellum-server
 ```
 
 Verify the full local quality gate (format, clippy `-D warnings`, unit/integration/model/golden tests, and bounded TLC):
@@ -45,8 +75,9 @@ Verify the full local quality gate (format, clippy `-D warnings`, unit/integrati
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 PROPTEST_CASES=256 cargo test --workspace
+just tla
 ```
 
 ## License
 
-MIT (pending open-source release).
+MIT — see [LICENSE](LICENSE).
