@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod mcp;
 pub mod metrics;
 pub mod routes;
 pub mod state;
