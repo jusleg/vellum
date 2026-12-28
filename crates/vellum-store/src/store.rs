@@ -1,0 +1,2263 @@
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono_tz::Tz;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use vellum_core::scheduler::{
+    BatteryPinAction, ScheduleDecision, ScheduleInput, ScheduleSelection, SchedulerState,
+    TimeWindow, evaluate_battery_hysteresis, evaluate_schedule,
+};
+use vellum_core::types::{
+    AlertPin, AlertSeverity, BitDepth, Device, DeviceTelemetrySample, DitherMode, PlaylistItem,
+    RevisionAuthor, Screen, ScreenKind, ScreenRevision, TokenRecord, TokenScope, normalize_mac,
+    validate_dimensions, validate_slug,
+};
+use vellum_core::{
+    DEFAULT_HEIGHT, DEFAULT_QUIET_REFRESH_SECS, DEFAULT_REFRESH_SECS, DEFAULT_WIDTH,
+};
+
+use crate::auth::{
+    CreatedSession, CreatedToken, OidcSession, PendingOidcAuth, compute_content_hash,
+    constant_time_eq_hex, generate_friendly_id, generate_secret_token, sha256_hex,
+};
+use crate::error::StoreError;
+use crate::migrations::run_migrations;
+
+pub const DEFAULT_DEVICE_LOG_RING_SIZE: usize = 100;
+
+/// Thread-safe SQLite store wrapping a synchronized `rusqlite::Connection` with WAL mode,
+/// `foreign_keys = ON`, `busy_timeout = 5000`, and automatic versioned migrations.
+#[derive(Clone, Debug)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisterDeviceInput {
+    pub mac: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: BitDepth,
+    pub timezone: Option<String>,
+    pub default_refresh_secs: u32,
+    pub quiet_start_hour: Option<u8>,
+    pub quiet_end_hour: Option<u8>,
+    pub quiet_refresh_secs: u32,
+}
+
+impl RegisterDeviceInput {
+    pub fn new(mac: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            mac: mac.into(),
+            name: name.into(),
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            bit_depth: BitDepth::One,
+            timezone: None,
+            default_refresh_secs: DEFAULT_REFRESH_SECS,
+            quiet_start_hour: None,
+            quiet_end_hour: None,
+            quiet_refresh_secs: DEFAULT_QUIET_REFRESH_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisteredDevice {
+    pub device: Device,
+    pub api_key: String,
+    pub playlist_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetryInput {
+    pub device_id: String,
+    pub battery_voltage: Option<f64>,
+    pub rssi: Option<i32>,
+    pub fw_version: Option<String>,
+    pub screen_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatteryTelemetryOutcome {
+    pub sample: DeviceTelemetrySample,
+    pub battery_action: BatteryPinAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLogEntry {
+    pub id: String,
+    pub device_id: String,
+    pub payload_json: String,
+    pub recorded_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WakeResult {
+    pub device: Device,
+    pub decision: ScheduleDecision,
+    pub screen: Option<Screen>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertScreenInput {
+    pub slug: String,
+    pub title: String,
+    pub kind: ScreenKind,
+    pub preset_name: Option<String>,
+    pub definition_json: String,
+    pub data_json: String,
+    pub auto_alert: bool,
+    pub dither: DitherMode,
+    pub bit_depth: BitDepth,
+    pub author: RevisionAuthor,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRenderRecord {
+    pub id: String,
+    pub screen_id: String,
+    pub content_hash: String,
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: BitDepth,
+    pub png_hash: String,
+    pub rendered_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebhookAlertAction {
+    None,
+    Upserted(String),
+    Cleared(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebhookPushResult {
+    pub screen: Screen,
+    pub auto_alert_action: WebhookAlertAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertAlertPinInput {
+    pub device_id: Option<String>,
+    pub key: String,
+    pub title: String,
+    pub message: String,
+    pub severity: AlertSeverity,
+    pub screen_id: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistWithItems {
+    pub id: String,
+    pub device_id: String,
+    pub name: String,
+    pub cursor_index: usize,
+    pub updated_at: DateTime<Utc>,
+    pub default_refresh_secs: u32,
+    pub quiet_start_hour: Option<u8>,
+    pub quiet_end_hour: Option<u8>,
+    pub quiet_refresh_secs: u32,
+    pub items: Vec<PlaylistItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SetPlaylistItemInput {
+    pub screen_id: String,
+    pub enabled: bool,
+    pub start_hour: Option<u8>,
+    pub end_hour: Option<u8>,
+    pub days_mask: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SetPlaylistInput {
+    pub items: Vec<SetPlaylistItemInput>,
+    pub quiet_window: Option<TimeWindow>,
+    pub quiet_refresh_secs: Option<u32>,
+    pub default_refresh_secs: Option<u32>,
+}
+
+impl Store {
+    /// Opens a persistent SQLite database at `path`, applying pragmas and automatic migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                StoreError::InvalidInput(format!(
+                    "failed to create parent dir '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn)
+    }
+
+    /// Opens an isolated in-memory SQLite database, applying pragmas and automatic migrations.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(mut conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+        run_migrations(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+    }
+
+    // -------------------------------------------------------------------------
+    // Devices & Telemetry
+    // -------------------------------------------------------------------------
+
+    /// Registers a device, stores only SHA-256 of its generated API key (`INV-SEC-01`),
+    /// and automatically creates its default playlist inside a `BEGIN IMMEDIATE` transaction.
+    pub fn register_device(
+        &self,
+        input: RegisterDeviceInput,
+        now: DateTime<Utc>,
+    ) -> Result<RegisteredDevice, StoreError> {
+        validate_dimensions(input.width, input.height)?;
+        let mac = normalize_mac(&input.mac);
+        if mac.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "device MAC address cannot be empty".to_owned(),
+            ));
+        }
+        let quiet = TimeWindow {
+            start_hour: input.quiet_start_hour,
+            end_hour: input.quiet_end_hour,
+        };
+        quiet.validate()?;
+        if let Some(ref tz) = input.timezone {
+            Tz::from_str(tz)
+                .map_err(|_| StoreError::InvalidInput(format!("invalid IANA timezone '{tz}'")))?;
+        }
+        if input.default_refresh_secs == 0 || input.quiet_refresh_secs == 0 {
+            return Err(StoreError::InvalidInput(
+                "refresh intervals must be > 0 seconds".to_owned(),
+            ));
+        }
+
+        let device_id = Uuid::new_v4().to_string();
+        let playlist_id = Uuid::new_v4().to_string();
+        let api_key = generate_secret_token("vlm_dev_");
+        let api_key_hash = sha256_hex(api_key.as_bytes());
+        let friendly_id = generate_friendly_id();
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE mac = ?1)",
+            params![mac],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(StoreError::Conflict(format!(
+                "device with MAC '{mac}' already exists"
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO devices (
+                id, mac, name, friendly_id, api_key_hash,
+                width, height, bit_depth, timezone,
+                default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                last_seen_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14)",
+            params![
+                device_id,
+                mac,
+                input.name,
+                friendly_id,
+                api_key_hash,
+                i64::from(input.width),
+                i64::from(input.height),
+                i64::from(input.bit_depth.as_u8()),
+                input.timezone,
+                i64::from(input.default_refresh_secs),
+                input.quiet_start_hour.map(i64::from),
+                input.quiet_end_hour.map(i64::from),
+                i64::from(input.quiet_refresh_secs),
+                now_str,
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO playlists (id, device_id, name, cursor_index, updated_at)
+             VALUES (?1, ?2, 'Default', 0, ?3)",
+            params![playlist_id, device_id, now_str],
+        )?;
+
+        tx.commit()?;
+
+        let device = Device {
+            id: device_id,
+            mac,
+            name: input.name,
+            friendly_id,
+            width: input.width,
+            height: input.height,
+            bit_depth: input.bit_depth,
+            timezone: input.timezone,
+            default_refresh_secs: input.default_refresh_secs,
+            quiet_start_hour: input.quiet_start_hour,
+            quiet_end_hour: input.quiet_end_hour,
+            quiet_refresh_secs: input.quiet_refresh_secs,
+            last_seen_at: None,
+            created_at: now,
+        };
+
+        Ok(RegisteredDevice {
+            device,
+            api_key,
+            playlist_id,
+        })
+    }
+
+    pub fn find_device_by_mac(&self, mac: &str) -> Result<Option<Device>, StoreError> {
+        let normalized = normalize_mac(mac);
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, mac, name, friendly_id, width, height, bit_depth, timezone,
+                    default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                    last_seen_at, created_at
+             FROM devices
+             WHERE mac = ?1",
+            params![normalized],
+            row_to_device,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn get_device_by_id(&self, device_id: &str) -> Result<Option<Device>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, mac, name, friendly_id, width, height, bit_depth, timezone,
+                    default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                    last_seen_at, created_at
+             FROM devices
+             WHERE id = ?1",
+            params![device_id],
+            row_to_device,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Authenticates a device using constant-time SHA-256 digest comparison (`INV-SEC-01`).
+    ///
+    /// If `optional_mac` is supplied, it MUST match the authenticated device's stored MAC
+    /// (otherwise returns `StoreError::Unauthorized`).
+    pub fn authenticate_device(
+        &self,
+        access_token: &str,
+        optional_mac: Option<&str>,
+    ) -> Result<Device, StoreError> {
+        if access_token.is_empty() {
+            return Err(StoreError::Unauthorized(
+                "missing device access token".to_owned(),
+            ));
+        }
+        let candidate_hash = sha256_hex(access_token.as_bytes());
+
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, mac, name, friendly_id, width, height, bit_depth, timezone,
+                    default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                    last_seen_at, created_at, api_key_hash
+             FROM devices",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let device = row_to_device(row)?;
+            let api_key_hash: String = row.get(14)?;
+            Ok((device, api_key_hash))
+        })?;
+
+        let mut matched: Option<Device> = None;
+        for row in rows {
+            let (device, stored_hash) = row?;
+            // Compare every stored hash in constant time without short-circuiting.
+            if constant_time_eq_hex(&candidate_hash, &stored_hash) {
+                matched = Some(device);
+            }
+        }
+
+        let Some(device) = matched else {
+            return Err(StoreError::Unauthorized(
+                "invalid device access token".to_owned(),
+            ));
+        };
+
+        if let Some(raw_mac) = optional_mac {
+            let normalized = normalize_mac(raw_mac);
+            if normalized != device.mac {
+                return Err(StoreError::Unauthorized(
+                    "device MAC header does not match authenticated device".to_owned(),
+                ));
+            }
+        }
+
+        Ok(device)
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<Device>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, mac, name, friendly_id, width, height, bit_depth, timezone,
+                    default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                    last_seen_at, created_at
+             FROM devices
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_device)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Records a telemetry sample and maintains the device's critical-battery alert pin
+    /// using hysteresis (`INV-SCHED-07`) inside a single `BEGIN IMMEDIATE` transaction.
+    pub fn record_telemetry_and_maintain_battery_pin(
+        &self,
+        input: TelemetryInput,
+        critical_volts: f64,
+        now: DateTime<Utc>,
+    ) -> Result<BatteryTelemetryOutcome, StoreError> {
+        let sample_id = Uuid::new_v4().to_string();
+        let now_str = fmt_ts(now);
+        let battery_key = format!("battery:{}", input.device_id);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let device_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1)",
+            params![input.device_id],
+            |row| row.get(0),
+        )?;
+        if !device_exists {
+            return Err(StoreError::NotFound(format!(
+                "device '{}' not found",
+                input.device_id
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO device_telemetry (
+                id, device_id, battery_voltage, rssi, fw_version, screen_id, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                sample_id,
+                input.device_id,
+                input.battery_voltage,
+                input.rssi,
+                input.fw_version,
+                input.screen_id,
+                now_str,
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+            params![now_str, input.device_id],
+        )?;
+
+        let has_active_battery_pin: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM alert_pins
+                WHERE key = ?1
+                  AND cleared_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > ?2)
+             )",
+            params![battery_key, now_str],
+            |row| row.get(0),
+        )?;
+
+        let action = evaluate_battery_hysteresis(
+            input.battery_voltage,
+            critical_volts,
+            has_active_battery_pin,
+        );
+
+        match action {
+            BatteryPinAction::UpsertCriticalPin => {
+                let volts = input.battery_voltage.unwrap_or(0.0);
+                let pin_id = Uuid::new_v4().to_string();
+                let expires_str = fmt_ts(now + Duration::hours(24));
+                let message = format!(
+                    "Critical battery voltage {:.2}V (threshold {:.2}V)",
+                    volts, critical_volts
+                );
+                tx.execute(
+                    "INSERT INTO alert_pins (
+                        id, device_id, key, title, message, severity, screen_id,
+                        expires_at, created_at, cleared_at
+                     ) VALUES (?1, ?2, ?3, 'Low Battery', ?4, 'warn', NULL, ?5, ?6, NULL)
+                     ON CONFLICT(key) DO UPDATE SET
+                        device_id = excluded.device_id,
+                        title = excluded.title,
+                        message = excluded.message,
+                        severity = excluded.severity,
+                        screen_id = excluded.screen_id,
+                        expires_at = excluded.expires_at,
+                        created_at = excluded.created_at,
+                        cleared_at = NULL",
+                    params![
+                        pin_id,
+                        input.device_id,
+                        battery_key,
+                        message,
+                        expires_str,
+                        now_str,
+                    ],
+                )?;
+            }
+            BatteryPinAction::ClearCriticalPin => {
+                tx.execute(
+                    "UPDATE alert_pins SET cleared_at = ?1
+                     WHERE key = ?2 AND cleared_at IS NULL",
+                    params![now_str, battery_key],
+                )?;
+            }
+            BatteryPinAction::None => {}
+        }
+
+        tx.commit()?;
+
+        Ok(BatteryTelemetryOutcome {
+            sample: DeviceTelemetrySample {
+                id: sample_id,
+                device_id: input.device_id,
+                battery_voltage: input.battery_voltage,
+                rssi: input.rssi,
+                fw_version: input.fw_version,
+                screen_id: input.screen_id,
+                recorded_at: now,
+            },
+            battery_action: action,
+        })
+    }
+
+    /// Appends a diagnostic log entry for `device_id`, trimming older entries so at most
+    /// `max_entries` (typically [`DEFAULT_DEVICE_LOG_RING_SIZE`]) remain per device.
+    pub fn append_device_log(
+        &self,
+        device_id: &str,
+        payload_json: &str,
+        now: DateTime<Utc>,
+        max_entries: usize,
+    ) -> Result<String, StoreError> {
+        if max_entries == 0 {
+            return Err(StoreError::InvalidInput(
+                "max_entries must be >= 1".to_owned(),
+            ));
+        }
+        // Validate JSON payload is well-formed JSON.
+        let _: serde_json::Value = serde_json::from_str(payload_json)?;
+
+        let log_id = Uuid::new_v4().to_string();
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let device_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1)",
+            params![device_id],
+            |row| row.get(0),
+        )?;
+        if !device_exists {
+            return Err(StoreError::NotFound(format!(
+                "device '{device_id}' not found"
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO device_logs (id, device_id, payload_json, recorded_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![log_id, device_id, payload_json, now_str],
+        )?;
+
+        tx.execute(
+            "DELETE FROM device_logs
+             WHERE device_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM device_logs
+                   WHERE device_id = ?1
+                   ORDER BY recorded_at DESC, rowid DESC
+                   LIMIT ?2
+               )",
+            params![device_id, max_entries as i64],
+        )?;
+
+        tx.commit()?;
+        Ok(log_id)
+    }
+
+    pub fn list_device_logs(
+        &self,
+        device_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DeviceLogEntry>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, device_id, payload_json, recorded_at
+             FROM device_logs
+             WHERE device_id = ?1
+             ORDER BY recorded_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![device_id, limit as i64], |row| {
+            Ok(DeviceLogEntry {
+                id: row.get(0)?,
+                device_id: row.get(1)?,
+                payload_json: row.get(2)?,
+                recorded_at: parse_ts_col(row, 3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn get_recent_telemetry(
+        &self,
+        device_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DeviceTelemetrySample>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, device_id, battery_voltage, rssi, fw_version, screen_id, recorded_at
+             FROM device_telemetry
+             WHERE device_id = ?1
+             ORDER BY recorded_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![device_id, limit as i64], |row| {
+            Ok(DeviceTelemetrySample {
+                id: row.get(0)?,
+                device_id: row.get(1)?,
+                battery_voltage: row.get(2)?,
+                rssi: row.get(3)?,
+                fw_version: row.get(4)?,
+                screen_id: row.get(5)?,
+                recorded_at: parse_ts_col(row, 6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    // -------------------------------------------------------------------------
+    // Smart Scheduler Wake Transaction (INV-SCHED-01..06)
+    // -------------------------------------------------------------------------
+
+    /// Evaluates the Smart Scheduler and atomically advances `playlists.cursor_index`
+    /// inside a single `BEGIN IMMEDIATE` transaction (`INV-SCHED-05`).
+    ///
+    /// Resolves timezone from `device.timezone` -> `default_tz` -> `UTC`, delegates purely
+    /// to `vellum_core::scheduler::evaluate_schedule`, updates `cursor_index` ONLY when
+    /// not in `AlertOverride` or `FallbackEmpty`, updates `devices.last_seen_at`, and
+    /// returns the decision plus the resolved `Screen` (if any).
+    pub fn evaluate_and_advance_wake(
+        &self,
+        device_id: &str,
+        now_utc: DateTime<Utc>,
+        default_tz: &str,
+    ) -> Result<WakeResult, StoreError> {
+        let now_str = fmt_ts(now_utc);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut device = tx
+            .query_row(
+                "SELECT id, mac, name, friendly_id, width, height, bit_depth, timezone,
+                        default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                        last_seen_at, created_at
+                 FROM devices
+                 WHERE id = ?1",
+                params![device_id],
+                row_to_device,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("device '{device_id}' not found")))?;
+
+        let tz = resolve_timezone(device.timezone.as_deref(), default_tz);
+        let now_local = now_utc.with_timezone(&tz);
+
+        let (playlist_id, cursor_index): (String, i64) = tx
+            .query_row(
+                "SELECT id, cursor_index FROM playlists WHERE device_id = ?1",
+                params![device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("playlist for device '{device_id}' not found"))
+            })?;
+
+        let playlist_items = {
+            let mut stmt = tx.prepare(
+                "SELECT id, playlist_id, screen_id, position, enabled, start_hour, end_hour, days_mask
+                 FROM playlist_items
+                 WHERE playlist_id = ?1
+                 ORDER BY position ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![playlist_id], row_to_playlist_item)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let alert_pins = {
+            let mut stmt = tx.prepare(
+                "SELECT id, device_id, key, title, message, severity, screen_id,
+                        expires_at, created_at, cleared_at
+                 FROM alert_pins
+                 WHERE cleared_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?1)
+                   AND (device_id IS NULL OR device_id = ?2)
+                 ORDER BY
+                    CASE severity WHEN 'critical' THEN 2 WHEN 'warn' THEN 1 ELSE 0 END DESC,
+                    (device_id IS NOT NULL) DESC,
+                    created_at DESC,
+                    id DESC",
+            )?;
+            let rows = stmt.query_map(params![now_str, device_id], row_to_alert_pin)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let input = ScheduleInput {
+            device_id: device.id.clone(),
+            now_local,
+            default_refresh_secs: device.default_refresh_secs,
+            quiet_window: TimeWindow {
+                start_hour: device.quiet_start_hour,
+                end_hour: device.quiet_end_hour,
+            },
+            quiet_refresh_secs: device.quiet_refresh_secs,
+            cursor_index: usize::try_from(cursor_index).unwrap_or(0),
+            playlist_items,
+            alert_pins,
+        };
+
+        let decision = evaluate_schedule(&input);
+
+        // Update cursor_index ONLY when not in AlertOverride or FallbackEmpty (INV-SCHED-02, INV-SCHED-04).
+        if !matches!(
+            decision.state,
+            SchedulerState::AlertOverride | SchedulerState::FallbackEmpty
+        ) {
+            tx.execute(
+                "UPDATE playlists SET cursor_index = ?1, updated_at = ?2 WHERE id = ?3",
+                params![decision.next_cursor_index as i64, now_str, playlist_id],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE devices SET last_seen_at = ?1 WHERE id = ?2",
+            params![now_str, device_id],
+        )?;
+        device.last_seen_at = Some(now_utc);
+
+        let screen = match &decision.selection {
+            ScheduleSelection::Screen { screen_id, .. } => query_screen_by_id(&tx, screen_id)?,
+            ScheduleSelection::AlertPin(pin) => match pin.screen_id.as_deref() {
+                Some(sid) => query_screen_by_id(&tx, sid)?,
+                None => None,
+            },
+            ScheduleSelection::EmptyFallback => None,
+        };
+
+        tx.commit()?;
+
+        Ok(WakeResult {
+            device,
+            decision,
+            screen,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Screens & Revisions (INV-REV-01, INV-REV-02)
+    // -------------------------------------------------------------------------
+
+    /// Creates or updates a screen, computes `content_hash`, and appends a strictly
+    /// monotonic `screen_revisions` snapshot (`INV-REV-01`).
+    pub fn upsert_screen(
+        &self,
+        input: UpsertScreenInput,
+        now: DateTime<Utc>,
+    ) -> Result<Screen, StoreError> {
+        validate_slug(&input.slug)?;
+        let content_hash = compute_content_hash(
+            input.kind,
+            input.preset_name.as_deref(),
+            &input.definition_json,
+            &input.data_json,
+            input.dither,
+            input.bit_depth,
+        );
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        struct ExistingScreenMeta {
+            id: String,
+            current_revision: i64,
+            rendered_hash: Option<String>,
+            rendered_at: Option<DateTime<Utc>>,
+        }
+
+        let existing = tx
+            .query_row(
+                "SELECT id, current_revision, rendered_hash, rendered_at
+                 FROM screens
+                 WHERE slug = ?1",
+                params![input.slug],
+                |row| {
+                    Ok(ExistingScreenMeta {
+                        id: row.get(0)?,
+                        current_revision: row.get(1)?,
+                        rendered_hash: row.get(2)?,
+                        rendered_at: parse_opt_ts_col(row, 3)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let (screen_id, next_rev, rendered_hash, rendered_at) = match existing {
+            Some(meta) => {
+                let next_rev = meta.current_revision + 1;
+                tx.execute(
+                    "UPDATE screens
+                     SET title = ?1, kind = ?2, preset_name = ?3,
+                         definition_json = ?4, data_json = ?5, auto_alert = ?6,
+                         dither = ?7, bit_depth = ?8, current_revision = ?9,
+                         content_hash = ?10, updated_at = ?11
+                     WHERE id = ?12",
+                    params![
+                        input.title,
+                        input.kind.as_str(),
+                        input.preset_name,
+                        input.definition_json,
+                        input.data_json,
+                        i64::from(input.auto_alert),
+                        input.dither.as_str(),
+                        i64::from(input.bit_depth.as_u8()),
+                        next_rev,
+                        content_hash,
+                        now_str,
+                        meta.id,
+                    ],
+                )?;
+                (meta.id, next_rev, meta.rendered_hash, meta.rendered_at)
+            }
+            None => {
+                let id = Uuid::new_v4().to_string();
+                let next_rev = 1i64;
+                tx.execute(
+                    "INSERT INTO screens (
+                        id, slug, title, kind, preset_name,
+                        definition_json, data_json, auto_alert,
+                        dither, bit_depth, current_revision,
+                        content_hash, rendered_hash, rendered_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
+                    params![
+                        id,
+                        input.slug,
+                        input.title,
+                        input.kind.as_str(),
+                        input.preset_name,
+                        input.definition_json,
+                        input.data_json,
+                        i64::from(input.auto_alert),
+                        input.dither.as_str(),
+                        i64::from(input.bit_depth.as_u8()),
+                        next_rev,
+                        content_hash,
+                        now_str,
+                    ],
+                )?;
+                (id, next_rev, None, None)
+            }
+        };
+
+        let rev_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO screen_revisions (
+                id, screen_id, revision, definition_json, data_json, author, note, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rev_id,
+                screen_id,
+                next_rev,
+                input.definition_json,
+                input.data_json,
+                input.author.as_str(),
+                input.note,
+                now_str,
+            ],
+        )?;
+
+        tx.commit()?;
+
+        Ok(Screen {
+            id: screen_id,
+            slug: input.slug,
+            title: input.title,
+            kind: input.kind,
+            preset_name: input.preset_name,
+            definition_json: input.definition_json,
+            data_json: input.data_json,
+            auto_alert: input.auto_alert,
+            dither: input.dither,
+            bit_depth: input.bit_depth,
+            current_revision: next_rev,
+            content_hash,
+            rendered_hash,
+            rendered_at,
+            updated_at: now,
+        })
+    }
+
+    /// Updates a screen's `data_json` via UI/MCP (`vellum_push_data`) and appends a new
+    /// monotonic revision (`INV-REV-01`).
+    pub fn push_screen_data(
+        &self,
+        slug: &str,
+        data_json: &str,
+        author: RevisionAuthor,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Screen, StoreError> {
+        let _: serde_json::Value = serde_json::from_str(data_json)?;
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut screen = query_screen_by_slug(&tx, slug)?
+            .ok_or_else(|| StoreError::NotFound(format!("screen '{slug}' not found")))?;
+
+        let next_rev = screen.current_revision + 1;
+        let content_hash = compute_content_hash(
+            screen.kind,
+            screen.preset_name.as_deref(),
+            &screen.definition_json,
+            data_json,
+            screen.dither,
+            screen.bit_depth,
+        );
+
+        tx.execute(
+            "UPDATE screens
+             SET data_json = ?1, current_revision = ?2, content_hash = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![data_json, next_rev, content_hash, now_str, screen.id],
+        )?;
+
+        tx.execute(
+            "INSERT INTO screen_revisions (
+                id, screen_id, revision, definition_json, data_json, author, note, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                Uuid::new_v4().to_string(),
+                screen.id,
+                next_rev,
+                screen.definition_json,
+                data_json,
+                author.as_str(),
+                note,
+                now_str,
+            ],
+        )?;
+
+        tx.commit()?;
+
+        screen.data_json = data_json.to_owned();
+        screen.current_revision = next_rev;
+        screen.content_hash = content_hash;
+        screen.updated_at = now;
+        Ok(screen)
+    }
+
+    pub fn get_screen_by_slug(&self, slug: &str) -> Result<Option<Screen>, StoreError> {
+        let conn = self.lock()?;
+        query_screen_by_slug(&conn, slug)
+    }
+
+    pub fn get_screen_by_id(&self, id: &str) -> Result<Option<Screen>, StoreError> {
+        let conn = self.lock()?;
+        query_screen_by_id(&conn, id)
+    }
+
+    pub fn list_screens(&self) -> Result<Vec<Screen>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, slug, title, kind, preset_name, definition_json, data_json,
+                    auto_alert, dither, bit_depth, current_revision, content_hash,
+                    rendered_hash, rendered_at, updated_at
+             FROM screens
+             ORDER BY slug ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_screen)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_revisions(
+        &self,
+        screen_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ScreenRevision>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, screen_id, revision, definition_json, data_json, author, note, created_at
+             FROM screen_revisions
+             WHERE screen_id = ?1
+             ORDER BY revision DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![screen_id, limit as i64], row_to_revision)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Restores a screen to `target_revision` by appending a NEW strictly monotonic revision
+    /// copying the target revision's `definition_json` and `data_json` (`INV-REV-01`).
+    pub fn rollback_screen(
+        &self,
+        slug: &str,
+        target_revision: i64,
+        author: RevisionAuthor,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Screen, StoreError> {
+        let now_str = fmt_ts(now);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut screen = query_screen_by_slug(&tx, slug)?
+            .ok_or_else(|| StoreError::NotFound(format!("screen '{slug}' not found")))?;
+
+        let target: ScreenRevision = tx
+            .query_row(
+                "SELECT id, screen_id, revision, definition_json, data_json, author, note, created_at
+                 FROM screen_revisions
+                 WHERE screen_id = ?1 AND revision = ?2",
+                params![screen.id, target_revision],
+                row_to_revision,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "revision {target_revision} for screen '{slug}' not found"
+                ))
+            })?;
+
+        let next_rev = screen.current_revision + 1;
+        let content_hash = compute_content_hash(
+            screen.kind,
+            screen.preset_name.as_deref(),
+            &target.definition_json,
+            &target.data_json,
+            screen.dither,
+            screen.bit_depth,
+        );
+        let effective_note =
+            note.or_else(|| Some(format!("Rollback to revision {target_revision}")));
+
+        tx.execute(
+            "UPDATE screens
+             SET definition_json = ?1, data_json = ?2, current_revision = ?3,
+                 content_hash = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                target.definition_json,
+                target.data_json,
+                next_rev,
+                content_hash,
+                now_str,
+                screen.id,
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO screen_revisions (
+                id, screen_id, revision, definition_json, data_json, author, note, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                Uuid::new_v4().to_string(),
+                screen.id,
+                next_rev,
+                target.definition_json,
+                target.data_json,
+                author.as_str(),
+                effective_note,
+                now_str,
+            ],
+        )?;
+
+        tx.commit()?;
+
+        screen.definition_json = target.definition_json;
+        screen.data_json = target.data_json;
+        screen.current_revision = next_rev;
+        screen.content_hash = content_hash;
+        screen.updated_at = now;
+        Ok(screen)
+    }
+
+    /// Deletes a screen by `slug`. Rejects with `StoreError::Conflict` if the screen is
+    /// the sole enabled item in any device playlist unless `force == true` (`INV-REV-02`).
+    pub fn delete_screen(&self, slug: &str, force: bool) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let screen_id: String = tx
+            .query_row(
+                "SELECT id FROM screens WHERE slug = ?1",
+                params![slug],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("screen '{slug}' not found")))?;
+
+        if !force {
+            let blocking_device: Option<String> = tx
+                .query_row(
+                    "SELECT p.device_id
+                     FROM playlists p
+                     WHERE EXISTS (
+                         SELECT 1 FROM playlist_items pi
+                         WHERE pi.playlist_id = p.id
+                           AND pi.screen_id = ?1
+                           AND pi.enabled = 1
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM playlist_items pi2
+                         WHERE pi2.playlist_id = p.id
+                           AND pi2.screen_id != ?1
+                           AND pi2.enabled = 1
+                     )
+                     LIMIT 1",
+                    params![screen_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(dev_id) = blocking_device {
+                return Err(StoreError::Conflict(format!(
+                    "screen '{slug}' is the sole enabled playlist item for device '{dev_id}'; pass force=true to delete"
+                )));
+            }
+        }
+
+        tx.execute("DELETE FROM screens WHERE id = ?1", params![screen_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Resolution PNG Cache
+    // -------------------------------------------------------------------------
+
+    pub fn get_cached_render(
+        &self,
+        screen_id: &str,
+        content_hash: &str,
+        width: u32,
+        height: u32,
+        bit_depth: BitDepth,
+    ) -> Result<Option<ScreenRenderRecord>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, screen_id, content_hash, width, height, bit_depth, png_hash, rendered_at
+             FROM screen_renders
+             WHERE screen_id = ?1
+               AND content_hash = ?2
+               AND width = ?3
+               AND height = ?4
+               AND bit_depth = ?5",
+            params![
+                screen_id,
+                content_hash,
+                i64::from(width),
+                i64::from(height),
+                i64::from(bit_depth.as_u8()),
+            ],
+            |row| {
+                let bd: u8 = row.get(5)?;
+                Ok(ScreenRenderRecord {
+                    id: row.get(0)?,
+                    screen_id: row.get(1)?,
+                    content_hash: row.get(2)?,
+                    width: row.get::<_, i64>(3)? as u32,
+                    height: row.get::<_, i64>(4)? as u32,
+                    bit_depth: BitDepth::from_u8(bd).map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            5,
+                            "bit_depth".to_owned(),
+                            rusqlite::types::Type::Integer,
+                        )
+                    })?,
+                    png_hash: row.get(6)?,
+                    rendered_at: parse_ts_col(row, 7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_cached_render(
+        &self,
+        screen_id: &str,
+        content_hash: &str,
+        width: u32,
+        height: u32,
+        bit_depth: BitDepth,
+        png_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ScreenRenderRecord, StoreError> {
+        validate_dimensions(width, height)?;
+        let id = Uuid::new_v4().to_string();
+        let now_str = fmt_ts(now);
+
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO screen_renders (
+                id, screen_id, content_hash, width, height, bit_depth, png_hash, rendered_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(screen_id, content_hash, width, height, bit_depth) DO UPDATE SET
+                png_hash = excluded.png_hash,
+                rendered_at = excluded.rendered_at",
+            params![
+                id,
+                screen_id,
+                content_hash,
+                i64::from(width),
+                i64::from(height),
+                i64::from(bit_depth.as_u8()),
+                png_hash,
+                now_str,
+            ],
+        )?;
+
+        let stored_id: String = conn.query_row(
+            "SELECT id FROM screen_renders
+             WHERE screen_id = ?1 AND content_hash = ?2
+               AND width = ?3 AND height = ?4 AND bit_depth = ?5",
+            params![
+                screen_id,
+                content_hash,
+                i64::from(width),
+                i64::from(height),
+                i64::from(bit_depth.as_u8()),
+            ],
+            |row| row.get(0),
+        )?;
+
+        Ok(ScreenRenderRecord {
+            id: stored_id,
+            screen_id: screen_id.to_owned(),
+            content_hash: content_hash.to_owned(),
+            width,
+            height,
+            bit_depth,
+            png_hash: png_hash.to_owned(),
+            rendered_at: now,
+        })
+    }
+
+    pub fn update_default_rendered_hash(
+        &self,
+        screen_id: &str,
+        png_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let now_str = fmt_ts(now);
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE screens SET rendered_hash = ?1, rendered_at = ?2 WHERE id = ?3",
+            params![png_hash, now_str, screen_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "screen '{screen_id}' not found"
+            )));
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Webhooks (INV-WH-01, INV-REV-01)
+    // -------------------------------------------------------------------------
+
+    /// Updates `screens.data_json` and `screens.content_hash` in place WITHOUT appending
+    /// a `screen_revisions` row (`INV-REV-01`).
+    ///
+    /// If `screen.auto_alert == true` and `data_json["down_count"]` is present:
+    /// - `down_count > 0` upserts ONLY `key = "webhook:<slug>"`.
+    /// - `down_count == 0` clears ONLY `key = "webhook:<slug>"` (`INV-WH-01`).
+    pub fn apply_webhook_push(
+        &self,
+        slug: &str,
+        data_json: &str,
+        content_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<WebhookPushResult, StoreError> {
+        let payload: serde_json::Value = serde_json::from_str(data_json)?;
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut screen = query_screen_by_slug(&tx, slug)?
+            .ok_or_else(|| StoreError::NotFound(format!("screen '{slug}' not found")))?;
+
+        tx.execute(
+            "UPDATE screens SET data_json = ?1, content_hash = ?2, updated_at = ?3 WHERE id = ?4",
+            params![data_json, content_hash, now_str, screen.id],
+        )?;
+
+        let mut auto_alert_action = WebhookAlertAction::None;
+        if screen.auto_alert
+            && let Some(down_count) = payload
+                .get("down_count")
+                .and_then(serde_json::Value::as_u64)
+        {
+            let key = format!("webhook:{slug}");
+            if down_count > 0 {
+                let pin_id = Uuid::new_v4().to_string();
+                let title = format!("{} Alert", screen.title);
+                let message = format!("{down_count} service(s) down on {slug}");
+                tx.execute(
+                    "INSERT INTO alert_pins (
+                        id, device_id, key, title, message, severity, screen_id,
+                        expires_at, created_at, cleared_at
+                     ) VALUES (?1, NULL, ?2, ?3, ?4, 'critical', ?5, NULL, ?6, NULL)
+                     ON CONFLICT(key) DO UPDATE SET
+                        device_id = NULL,
+                        title = excluded.title,
+                        message = excluded.message,
+                        severity = excluded.severity,
+                        screen_id = excluded.screen_id,
+                        expires_at = NULL,
+                        created_at = excluded.created_at,
+                        cleared_at = NULL",
+                    params![pin_id, key, title, message, screen.id, now_str],
+                )?;
+                auto_alert_action = WebhookAlertAction::Upserted(key);
+            } else {
+                let cleared = tx.execute(
+                    "UPDATE alert_pins SET cleared_at = ?1
+                     WHERE key = ?2 AND cleared_at IS NULL",
+                    params![now_str, key],
+                )?;
+                if cleared > 0 {
+                    auto_alert_action = WebhookAlertAction::Cleared(key);
+                }
+            }
+        }
+
+        tx.commit()?;
+
+        screen.data_json = data_json.to_owned();
+        screen.content_hash = content_hash.to_owned();
+        screen.updated_at = now;
+
+        Ok(WebhookPushResult {
+            screen,
+            auto_alert_action,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Alerts & Playlists
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_alert_pin(
+        &self,
+        input: UpsertAlertPinInput,
+        now: DateTime<Utc>,
+    ) -> Result<AlertPin, StoreError> {
+        if input.key.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "alert pin key cannot be empty".to_owned(),
+            ));
+        }
+        let pin_id = Uuid::new_v4().to_string();
+        let now_str = fmt_ts(now);
+        let expires_str = input.expires_at.map(fmt_ts);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT INTO alert_pins (
+                id, device_id, key, title, message, severity, screen_id,
+                expires_at, created_at, cleared_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+             ON CONFLICT(key) DO UPDATE SET
+                device_id = excluded.device_id,
+                title = excluded.title,
+                message = excluded.message,
+                severity = excluded.severity,
+                screen_id = excluded.screen_id,
+                expires_at = excluded.expires_at,
+                created_at = excluded.created_at,
+                cleared_at = NULL",
+            params![
+                pin_id,
+                input.device_id,
+                input.key,
+                input.title,
+                input.message,
+                input.severity.as_str(),
+                input.screen_id,
+                expires_str,
+                now_str,
+            ],
+        )?;
+
+        let stored = tx.query_row(
+            "SELECT id, device_id, key, title, message, severity, screen_id,
+                    expires_at, created_at, cleared_at
+             FROM alert_pins
+             WHERE key = ?1",
+            params![input.key],
+            row_to_alert_pin,
+        )?;
+
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    pub fn clear_alert_pin(&self, key: &str, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        let now_str = fmt_ts(now);
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE alert_pins SET cleared_at = ?1 WHERE key = ?2 AND cleared_at IS NULL",
+            params![now_str, key],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Lists all active, unexpired alert pins in deterministic tie-break order (`INV-SCHED-03`).
+    pub fn list_active_alerts(
+        &self,
+        device_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<AlertPin>, StoreError> {
+        let now_str = fmt_ts(now);
+        let conn = self.lock()?;
+        if let Some(did) = device_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, device_id, key, title, message, severity, screen_id,
+                        expires_at, created_at, cleared_at
+                 FROM alert_pins
+                 WHERE cleared_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?1)
+                   AND (device_id IS NULL OR device_id = ?2)
+                 ORDER BY
+                    CASE severity WHEN 'critical' THEN 2 WHEN 'warn' THEN 1 ELSE 0 END DESC,
+                    (device_id IS NOT NULL) DESC,
+                    created_at DESC,
+                    id DESC",
+            )?;
+            let rows = stmt.query_map(params![now_str, did], row_to_alert_pin)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, device_id, key, title, message, severity, screen_id,
+                        expires_at, created_at, cleared_at
+                 FROM alert_pins
+                 WHERE cleared_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?1)
+                 ORDER BY
+                    CASE severity WHEN 'critical' THEN 2 WHEN 'warn' THEN 1 ELSE 0 END DESC,
+                    (device_id IS NOT NULL) DESC,
+                    created_at DESC,
+                    id DESC",
+            )?;
+            let rows = stmt.query_map(params![now_str], row_to_alert_pin)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        }
+    }
+
+    pub fn get_playlist(&self, device_id: &str) -> Result<PlaylistWithItems, StoreError> {
+        let conn = self.lock()?;
+        query_playlist_with_items(&conn, device_id)
+    }
+
+    /// Replaces a device's playlist items (and optionally quiet-hours/default refresh settings),
+    /// rejecting any single-null or out-of-range `TimeWindow` (`INV-SCHED-04`).
+    pub fn set_playlist(
+        &self,
+        device_id: &str,
+        input: SetPlaylistInput,
+        now: DateTime<Utc>,
+    ) -> Result<PlaylistWithItems, StoreError> {
+        for item in &input.items {
+            let win = TimeWindow {
+                start_hour: item.start_hour,
+                end_hour: item.end_hour,
+            };
+            win.validate()?;
+            if item.days_mask > 0x7F {
+                return Err(StoreError::InvalidInput(format!(
+                    "days_mask {} exceeds 7-bit range 0..=127",
+                    item.days_mask
+                )));
+            }
+        }
+        if let Some(quiet) = input.quiet_window {
+            quiet.validate()?;
+        }
+        if input.default_refresh_secs == Some(0) || input.quiet_refresh_secs == Some(0) {
+            return Err(StoreError::InvalidInput(
+                "refresh intervals must be > 0 seconds".to_owned(),
+            ));
+        }
+
+        let now_str = fmt_ts(now);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let playlist_id: String = tx
+            .query_row(
+                "SELECT id FROM playlists WHERE device_id = ?1",
+                params![device_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("playlist for device '{device_id}' not found"))
+            })?;
+
+        if let Some(quiet) = input.quiet_window {
+            tx.execute(
+                "UPDATE devices SET quiet_start_hour = ?1, quiet_end_hour = ?2 WHERE id = ?3",
+                params![
+                    quiet.start_hour.map(i64::from),
+                    quiet.end_hour.map(i64::from),
+                    device_id,
+                ],
+            )?;
+        }
+        if let Some(quiet_secs) = input.quiet_refresh_secs {
+            tx.execute(
+                "UPDATE devices SET quiet_refresh_secs = ?1 WHERE id = ?2",
+                params![i64::from(quiet_secs), device_id],
+            )?;
+        }
+        if let Some(default_secs) = input.default_refresh_secs {
+            tx.execute(
+                "UPDATE devices SET default_refresh_secs = ?1 WHERE id = ?2",
+                params![i64::from(default_secs), device_id],
+            )?;
+        }
+
+        tx.execute(
+            "DELETE FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+
+        for (idx, item) in input.items.iter().enumerate() {
+            let screen_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM screens WHERE id = ?1)",
+                params![item.screen_id],
+                |row| row.get(0),
+            )?;
+            if !screen_exists {
+                return Err(StoreError::NotFound(format!(
+                    "screen '{}' not found",
+                    item.screen_id
+                )));
+            }
+            tx.execute(
+                "INSERT INTO playlist_items (
+                    id, playlist_id, screen_id, position, enabled, start_hour, end_hour, days_mask
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    playlist_id,
+                    item.screen_id,
+                    idx as i64,
+                    i64::from(item.enabled),
+                    item.start_hour.map(i64::from),
+                    item.end_hour.map(i64::from),
+                    i64::from(item.days_mask),
+                ],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now_str, playlist_id],
+        )?;
+
+        let result = query_playlist_with_items(&tx, device_id)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    // -------------------------------------------------------------------------
+    // Scoped Tokens (INV-SEC-01)
+    // -------------------------------------------------------------------------
+
+    /// Creates a scoped token (`mcp`, `webhook` scoped to `screen_slug`, or `admin`).
+    /// Only the SHA-256 hash is persisted in SQLite (`INV-SEC-01`).
+    pub fn create_token(
+        &self,
+        name: &str,
+        scope: TokenScope,
+        screen_slug: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<CreatedToken, StoreError> {
+        if name.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "token name cannot be empty".to_owned(),
+            ));
+        }
+        match (scope, screen_slug) {
+            (TokenScope::Webhook, Some(slug)) => validate_slug(slug)?,
+            (TokenScope::Webhook, None) => {
+                return Err(StoreError::InvalidInput(
+                    "webhook tokens require screen_slug".to_owned(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(StoreError::InvalidInput(
+                    "screen_slug is only permitted for webhook tokens".to_owned(),
+                ));
+            }
+            (_, None) => {}
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let prefix = match scope {
+            TokenScope::Mcp => "vlm_mcp_",
+            TokenScope::Webhook => "vlm_wh_",
+            TokenScope::Admin => "vlm_adm_",
+        };
+        let plaintext_token = generate_secret_token(prefix);
+        let token_hash = sha256_hex(plaintext_token.as_bytes());
+        let now_str = fmt_ts(now);
+
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO tokens (id, name, scope, screen_slug, token_hash, last_used_at, created_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL)",
+            params![id, name, scope.as_str(), screen_slug, token_hash, now_str],
+        )?;
+
+        Ok(CreatedToken {
+            record: TokenRecord {
+                id,
+                name: name.to_owned(),
+                scope,
+                screen_slug: screen_slug.map(str::to_owned),
+                last_used_at: None,
+                created_at: now,
+                revoked_at: None,
+            },
+            plaintext_token,
+        })
+    }
+
+    /// Verifies a scoped token using constant-time SHA-256 comparison (`INV-SEC-01`).
+    /// For `TokenScope::Webhook`, `expected_screen_slug` MUST match `tokens.screen_slug`.
+    pub fn verify_token(
+        &self,
+        plaintext_token: &str,
+        expected_scope: TokenScope,
+        expected_screen_slug: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<TokenRecord, StoreError> {
+        if plaintext_token.is_empty() {
+            return Err(StoreError::Unauthorized("missing bearer token".to_owned()));
+        }
+        if expected_scope == TokenScope::Webhook && expected_screen_slug.is_none() {
+            return Err(StoreError::Unauthorized(
+                "webhook verification requires screen_slug".to_owned(),
+            ));
+        }
+
+        let candidate_hash = sha256_hex(plaintext_token.as_bytes());
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let candidates: Vec<(TokenRecord, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, scope, screen_slug, last_used_at, created_at, revoked_at, token_hash
+                 FROM tokens
+                 WHERE scope = ?1 AND revoked_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![expected_scope.as_str()], |row| {
+                let rec = row_to_token(row)?;
+                let hash: String = row.get(7)?;
+                Ok((rec, hash))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut matched: Option<TokenRecord> = None;
+        for (record, stored_hash) in candidates {
+            let hash_matches = constant_time_eq_hex(&candidate_hash, &stored_hash);
+            let slug_matches = match expected_scope {
+                TokenScope::Webhook => record.screen_slug.as_deref() == expected_screen_slug,
+                _ => true,
+            };
+            if hash_matches && slug_matches {
+                matched = Some(record);
+            }
+        }
+
+        let Some(mut record) = matched else {
+            return Err(StoreError::Unauthorized(
+                "invalid or revoked token".to_owned(),
+            ));
+        };
+
+        tx.execute(
+            "UPDATE tokens SET last_used_at = ?1 WHERE id = ?2",
+            params![now_str, record.id],
+        )?;
+        tx.commit()?;
+
+        record.last_used_at = Some(now);
+        Ok(record)
+    }
+
+    pub fn revoke_token(&self, token_id: &str, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        let now_str = fmt_ts(now);
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![now_str, token_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_tokens(&self) -> Result<Vec<TokenRecord>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, scope, screen_slug, last_used_at, created_at, revoked_at
+             FROM tokens
+             ORDER BY created_at DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_token)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    // -------------------------------------------------------------------------
+    // OIDC Pending Auth & Sessions (INV-SEC-01, INV-SEC-03)
+    // -------------------------------------------------------------------------
+
+    /// Persists a single-use OIDC PKCE/state/nonce record hashed by SHA-256 of `plaintext_state`.
+    pub fn insert_pending_auth(
+        &self,
+        plaintext_state: &str,
+        nonce: &str,
+        pkce_verifier: &str,
+        redirect_to: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<PendingOidcAuth, StoreError> {
+        if plaintext_state.is_empty() || nonce.is_empty() || pkce_verifier.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "OIDC state, nonce, and pkce_verifier must be non-empty".to_owned(),
+            ));
+        }
+        let state_hash = sha256_hex(plaintext_state.as_bytes());
+        let now_str = fmt_ts(now);
+        let exp_str = fmt_ts(expires_at);
+
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO oidc_pending_auth (
+                state_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                state_hash,
+                nonce,
+                pkce_verifier,
+                redirect_to,
+                exp_str,
+                now_str
+            ],
+        )?;
+
+        Ok(PendingOidcAuth {
+            state_hash,
+            nonce: nonce.to_owned(),
+            pkce_verifier: pkce_verifier.to_owned(),
+            redirect_to: redirect_to.to_owned(),
+            expires_at,
+            created_at: now,
+        })
+    }
+
+    /// Atomically consumes a single-use `oidc_pending_auth` row inside `BEGIN IMMEDIATE`
+    /// using constant-time state hash verification (`INV-SEC-03`).
+    pub fn consume_pending_auth(
+        &self,
+        plaintext_state: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PendingOidcAuth>, StoreError> {
+        if plaintext_state.is_empty() {
+            return Ok(None);
+        }
+        let candidate_hash = sha256_hex(plaintext_state.as_bytes());
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Opportunistically prune expired pending auth entries.
+        tx.execute(
+            "DELETE FROM oidc_pending_auth WHERE expires_at <= ?1",
+            params![now_str],
+        )?;
+
+        let rows: Vec<PendingOidcAuth> = {
+            let mut stmt = tx.prepare(
+                "SELECT state_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at
+                 FROM oidc_pending_auth
+                 WHERE expires_at > ?1",
+            )?;
+            let mapped = stmt.query_map(params![now_str], |row| {
+                Ok(PendingOidcAuth {
+                    state_hash: row.get(0)?,
+                    nonce: row.get(1)?,
+                    pkce_verifier: row.get(2)?,
+                    redirect_to: row.get(3)?,
+                    expires_at: parse_ts_col(row, 4)?,
+                    created_at: parse_ts_col(row, 5)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut matched: Option<PendingOidcAuth> = None;
+        for row in rows {
+            if constant_time_eq_hex(&candidate_hash, &row.state_hash) {
+                matched = Some(row);
+            }
+        }
+
+        if let Some(ref pending) = matched {
+            let deleted = tx.execute(
+                "DELETE FROM oidc_pending_auth WHERE state_hash = ?1",
+                params![pending.state_hash],
+            )?;
+            if deleted != 1 {
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
+
+        tx.commit()?;
+        Ok(matched)
+    }
+
+    /// Creates an OIDC session, storing only SHA-256 of the opaque CSPRNG cookie token (`INV-SEC-01`, `INV-SEC-03`).
+    pub fn create_session(
+        &self,
+        subject: &str,
+        email: Option<&str>,
+        name: Option<&str>,
+        groups: &[String],
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<CreatedSession, StoreError> {
+        let id = Uuid::new_v4().to_string();
+        let plaintext_token = generate_secret_token("vlm_ses_");
+        let token_hash = sha256_hex(plaintext_token.as_bytes());
+        let groups_json = serde_json::to_string(groups)?;
+        let now_str = fmt_ts(now);
+        let exp_str = fmt_ts(expires_at);
+
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO oidc_sessions (
+                id, token_hash, subject, email, name, groups_json, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                token_hash,
+                subject,
+                email,
+                name,
+                groups_json,
+                exp_str,
+                now_str
+            ],
+        )?;
+
+        Ok(CreatedSession {
+            session: OidcSession {
+                id,
+                subject: subject.to_owned(),
+                email: email.map(str::to_owned),
+                name: name.map(str::to_owned),
+                groups: groups.to_vec(),
+                expires_at,
+                created_at: now,
+            },
+            plaintext_token,
+        })
+    }
+
+    /// Looks up an unexpired session by constant-time comparison against `oidc_sessions.token_hash`.
+    pub fn get_valid_session(
+        &self,
+        plaintext_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<OidcSession>, StoreError> {
+        if plaintext_token.is_empty() {
+            return Ok(None);
+        }
+        let candidate_hash = sha256_hex(plaintext_token.as_bytes());
+        let now_str = fmt_ts(now);
+
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, token_hash, subject, email, name, groups_json, expires_at, created_at
+             FROM oidc_sessions
+             WHERE expires_at > ?1",
+        )?;
+        let rows = stmt.query_map(params![now_str], |row| {
+            let token_hash: String = row.get(1)?;
+            let groups_json: String = row.get(5)?;
+            let groups: Vec<String> = serde_json::from_str(&groups_json).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    5,
+                    "groups_json".to_owned(),
+                    rusqlite::types::Type::Text,
+                )
+            })?;
+            Ok((
+                OidcSession {
+                    id: row.get(0)?,
+                    subject: row.get(2)?,
+                    email: row.get(3)?,
+                    name: row.get(4)?,
+                    groups,
+                    expires_at: parse_ts_col(row, 6)?,
+                    created_at: parse_ts_col(row, 7)?,
+                },
+                token_hash,
+            ))
+        })?;
+
+        let mut matched: Option<OidcSession> = None;
+        for row in rows {
+            let (session, stored_hash) = row?;
+            if constant_time_eq_hex(&candidate_hash, &stored_hash) {
+                matched = Some(session);
+            }
+        }
+        Ok(matched)
+    }
+
+    pub fn delete_session(&self, plaintext_token: &str) -> Result<bool, StoreError> {
+        if plaintext_token.is_empty() {
+            return Ok(false);
+        }
+        let candidate_hash = sha256_hex(plaintext_token.as_bytes());
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "DELETE FROM oidc_sessions WHERE token_hash = ?1",
+            params![candidate_hash],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Internal Helpers
+// -----------------------------------------------------------------------------
+
+pub(crate) fn fmt_ts(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn parse_ts_col(row: &Row<'_>, idx: usize) -> rusqlite::Result<DateTime<Utc>> {
+    let raw: String = row.get(idx)?;
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| rusqlite::Error::InvalidColumnType(idx, raw, rusqlite::types::Type::Text))
+}
+
+fn parse_opt_ts_col(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    let raw: Option<String> = row.get(idx)?;
+    match raw {
+        Some(s) => DateTime::parse_from_rfc3339(&s)
+            .map(|dt| Some(dt.with_timezone(&Utc)))
+            .map_err(|_| rusqlite::Error::InvalidColumnType(idx, s, rusqlite::types::Type::Text)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_timezone(device_tz: Option<&str>, default_tz: &str) -> Tz {
+    if let Some(tz_str) = device_tz
+        && let Ok(tz) = Tz::from_str(tz_str)
+    {
+        return tz;
+    }
+    Tz::from_str(default_tz).unwrap_or(chrono_tz::UTC)
+}
+
+fn row_to_device(row: &Row<'_>) -> rusqlite::Result<Device> {
+    let bd: u8 = row.get(6)?;
+    let bit_depth = BitDepth::from_u8(bd).map_err(|_| {
+        rusqlite::Error::InvalidColumnType(
+            6,
+            "bit_depth".to_owned(),
+            rusqlite::types::Type::Integer,
+        )
+    })?;
+    Ok(Device {
+        id: row.get(0)?,
+        mac: row.get(1)?,
+        name: row.get(2)?,
+        friendly_id: row.get(3)?,
+        width: row.get::<_, i64>(4)? as u32,
+        height: row.get::<_, i64>(5)? as u32,
+        bit_depth,
+        timezone: row.get(7)?,
+        default_refresh_secs: row.get::<_, i64>(8)? as u32,
+        quiet_start_hour: row.get::<_, Option<i64>>(9)?.map(|v| v as u8),
+        quiet_end_hour: row.get::<_, Option<i64>>(10)?.map(|v| v as u8),
+        quiet_refresh_secs: row.get::<_, i64>(11)? as u32,
+        last_seen_at: parse_opt_ts_col(row, 12)?,
+        created_at: parse_ts_col(row, 13)?,
+    })
+}
+
+fn row_to_screen(row: &Row<'_>) -> rusqlite::Result<Screen> {
+    let kind_s: String = row.get(3)?;
+    let kind = ScreenKind::parse(&kind_s).ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(3, kind_s, rusqlite::types::Type::Text)
+    })?;
+    let dither_s: String = row.get(8)?;
+    let dither = DitherMode::parse(&dither_s).ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(8, dither_s, rusqlite::types::Type::Text)
+    })?;
+    let bd: u8 = row.get(9)?;
+    let bit_depth = BitDepth::from_u8(bd).map_err(|_| {
+        rusqlite::Error::InvalidColumnType(
+            9,
+            "bit_depth".to_owned(),
+            rusqlite::types::Type::Integer,
+        )
+    })?;
+    let auto_alert_i: i64 = row.get(7)?;
+    Ok(Screen {
+        id: row.get(0)?,
+        slug: row.get(1)?,
+        title: row.get(2)?,
+        kind,
+        preset_name: row.get(4)?,
+        definition_json: row.get(5)?,
+        data_json: row.get(6)?,
+        auto_alert: auto_alert_i != 0,
+        dither,
+        bit_depth,
+        current_revision: row.get(10)?,
+        content_hash: row.get(11)?,
+        rendered_hash: row.get(12)?,
+        rendered_at: parse_opt_ts_col(row, 13)?,
+        updated_at: parse_ts_col(row, 14)?,
+    })
+}
+
+fn row_to_revision(row: &Row<'_>) -> rusqlite::Result<ScreenRevision> {
+    let author_s: String = row.get(5)?;
+    let author = RevisionAuthor::parse(&author_s).ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(5, author_s, rusqlite::types::Type::Text)
+    })?;
+    Ok(ScreenRevision {
+        id: row.get(0)?,
+        screen_id: row.get(1)?,
+        revision: row.get(2)?,
+        definition_json: row.get(3)?,
+        data_json: row.get(4)?,
+        author,
+        note: row.get(6)?,
+        created_at: parse_ts_col(row, 7)?,
+    })
+}
+
+fn row_to_playlist_item(row: &Row<'_>) -> rusqlite::Result<PlaylistItem> {
+    let enabled_i: i64 = row.get(4)?;
+    Ok(PlaylistItem {
+        id: row.get(0)?,
+        playlist_id: row.get(1)?,
+        screen_id: row.get(2)?,
+        position: row.get(3)?,
+        enabled: enabled_i != 0,
+        start_hour: row.get::<_, Option<i64>>(5)?.map(|v| v as u8),
+        end_hour: row.get::<_, Option<i64>>(6)?.map(|v| v as u8),
+        days_mask: row.get::<_, i64>(7)? as u8,
+    })
+}
+
+fn row_to_alert_pin(row: &Row<'_>) -> rusqlite::Result<AlertPin> {
+    let sev_s: String = row.get(5)?;
+    let severity = AlertSeverity::parse(&sev_s)
+        .ok_or_else(|| rusqlite::Error::InvalidColumnType(5, sev_s, rusqlite::types::Type::Text))?;
+    Ok(AlertPin {
+        id: row.get(0)?,
+        device_id: row.get(1)?,
+        key: row.get(2)?,
+        title: row.get(3)?,
+        message: row.get(4)?,
+        severity,
+        screen_id: row.get(6)?,
+        expires_at: parse_opt_ts_col(row, 7)?,
+        created_at: parse_ts_col(row, 8)?,
+        cleared_at: parse_opt_ts_col(row, 9)?,
+    })
+}
+
+fn row_to_token(row: &Row<'_>) -> rusqlite::Result<TokenRecord> {
+    let scope_s: String = row.get(2)?;
+    let scope = TokenScope::parse(&scope_s).ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(2, scope_s, rusqlite::types::Type::Text)
+    })?;
+    Ok(TokenRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        scope,
+        screen_slug: row.get(3)?,
+        last_used_at: parse_opt_ts_col(row, 4)?,
+        created_at: parse_ts_col(row, 5)?,
+        revoked_at: parse_opt_ts_col(row, 6)?,
+    })
+}
+
+fn query_screen_by_slug(conn: &Connection, slug: &str) -> Result<Option<Screen>, StoreError> {
+    conn.query_row(
+        "SELECT id, slug, title, kind, preset_name, definition_json, data_json,
+                auto_alert, dither, bit_depth, current_revision, content_hash,
+                rendered_hash, rendered_at, updated_at
+         FROM screens
+         WHERE slug = ?1",
+        params![slug],
+        row_to_screen,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn query_screen_by_id(conn: &Connection, id: &str) -> Result<Option<Screen>, StoreError> {
+    conn.query_row(
+        "SELECT id, slug, title, kind, preset_name, definition_json, data_json,
+                auto_alert, dither, bit_depth, current_revision, content_hash,
+                rendered_hash, rendered_at, updated_at
+         FROM screens
+         WHERE id = ?1",
+        params![id],
+        row_to_screen,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn query_playlist_with_items(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<PlaylistWithItems, StoreError> {
+    struct PlaylistHeaderRow {
+        id: String,
+        name: String,
+        cursor_index: i64,
+        updated_at: DateTime<Utc>,
+        default_refresh_secs: u32,
+        quiet_start_hour: Option<u8>,
+        quiet_end_hour: Option<u8>,
+        quiet_refresh_secs: u32,
+    }
+
+    let header = conn
+        .query_row(
+            "SELECT p.id, p.name, p.cursor_index, p.updated_at,
+                    d.default_refresh_secs, d.quiet_start_hour, d.quiet_end_hour, d.quiet_refresh_secs
+             FROM playlists p
+             JOIN devices d ON d.id = p.device_id
+             WHERE p.device_id = ?1",
+            params![device_id],
+            |row| {
+                Ok(PlaylistHeaderRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    cursor_index: row.get(2)?,
+                    updated_at: parse_ts_col(row, 3)?,
+                    default_refresh_secs: row.get::<_, i64>(4)? as u32,
+                    quiet_start_hour: row.get::<_, Option<i64>>(5)?.map(|v| v as u8),
+                    quiet_end_hour: row.get::<_, Option<i64>>(6)?.map(|v| v as u8),
+                    quiet_refresh_secs: row.get::<_, i64>(7)? as u32,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!("playlist for device '{device_id}' not found"))
+        })?;
+
+    let mut stmt = conn.prepare(
+        "SELECT id, playlist_id, screen_id, position, enabled, start_hour, end_hour, days_mask
+         FROM playlist_items
+         WHERE playlist_id = ?1
+         ORDER BY position ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![header.id], row_to_playlist_item)?;
+    let items = rows.collect::<Result<Vec<_>, _>>()?;
+
+    Ok(PlaylistWithItems {
+        id: header.id,
+        device_id: device_id.to_owned(),
+        name: header.name,
+        cursor_index: usize::try_from(header.cursor_index).unwrap_or(0),
+        updated_at: header.updated_at,
+        default_refresh_secs: header.default_refresh_secs,
+        quiet_start_hour: header.quiet_start_hour,
+        quiet_end_hour: header.quiet_end_hour,
+        quiet_refresh_secs: header.quiet_refresh_secs,
+        items,
+    })
+}

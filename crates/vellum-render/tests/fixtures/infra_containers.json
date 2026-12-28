@@ -1,0 +1,44 @@
+{
+  "eyebrow": "CLUSTER TELEMETRY",
+  "headline": "INFRA & TOP CONTAINERS",
+  "unit": "MiB RAM",
+  "updated_at": "2026-01-15 08:30 UTC",
+  "badges": [
+    { "value": "3", "label": "HOSTS", "inverted": true },
+    { "value": "24", "label": "RUNNING" },
+    { "value": "4.9G", "label": "USED" }
+  ],
+  "hosts": [
+    {
+      "title": "node-01",
+      "meta": "4c · 16G",
+      "cpu_pct": 26,
+      "ram_pct": 54,
+      "disk_pct": 41
+    },
+    {
+      "title": "node-02",
+      "meta": "8c · 32G",
+      "cpu_pct": 48,
+      "ram_pct": 71,
+      "disk_pct": 62
+    },
+    {
+      "title": "storage-01",
+      "meta": "4c · 8G",
+      "cpu_pct": 14,
+      "ram_pct": 33,
+      "disk_pct": 74
+    }
+  ],
+  "containers": [
+    { "label": "postgres-primary", "tag": "node-02", "value": 1480, "display_value": "1480M" },
+    { "label": "prometheus-tsdb", "tag": "node-01", "value": 1024, "display_value": "1024M" },
+    { "label": "media-transcoder", "tag": "node-02", "value": 890, "display_value": "890M" },
+    { "label": "home-automation", "tag": "node-01", "value": 640, "display_value": "640M" },
+    { "label": "object-storage", "tag": "storage-01", "value": 512, "display_value": "512M" },
+    { "label": "edge-proxy", "tag": "node-01", "value": 240, "display_value": "240M" },
+    { "label": "oidc-server", "tag": "node-01", "value": 168, "display_value": "168M" },
+    { "label": "vellum-server", "tag": "node-01", "value": 14, "display_value": "14M" }
+  ]
+}

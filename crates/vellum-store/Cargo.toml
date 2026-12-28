@@ -17,3 +17,6 @@ subtle.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 vellum-core = { path = "../vellum-core" }
+
+[dev-dependencies]
+proptest.workspace = true

@@ -4,7 +4,7 @@
 
 Vellum replaces browser-based TRMNL servers (~750 MiB across Ruby, headless Chromium, PostgreSQL, and Valkey) with a **single ~10–15 MiB static Rust binary** backed by SQLite, a pure-Rust SVG/dither renderer, a built-in **MCP server** for AI agents, **generic OIDC** auth, and native **Prometheus** device telemetry.
 
-> **Status (Phase 0 scaffold):** The Cargo workspace, technical specification, verification harness, and CI gate are in place. HTTP routes, SQLite migrations, and rendering are being built next in Phase 1 (see [ROADMAP.md](ROADMAP.md)); `vellum-server` currently logs initialization and exits cleanly.
+> **Status (Phase 1 MVP complete):** Core TRMNL BYOS protocol (`/api/setup`, `/api/display`, `/api/log`, `/screens/:hash.png`), SQLite WAL persistence, pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms` in `--release`), Smart Scheduler (`proptest` + `stateright` + TLA+ `Scheduler.tla`), scoped webhooks, Open-Meteo poller, and dedicated internal Prometheus `/metrics` are implemented and verified. Next up: Phase 2 (`/mcp` server) and Phase 3 (OIDC + pure-Rust operational Admin UI).
 
 ## Highlights
 
@@ -32,15 +32,20 @@ crates/
   vellum-server/   Axum HTTP server: TRMNL API, webhooks, OIDC, /mcp, /metrics, embedded UI
 ```
 
-## Quickstart (Phase 0 Scaffold Verification)
+## Quickstart (Local Dev)
+
+```sh
+cp .env.example .env
+cargo run -p vellum-server
+```
+
+Verify the full local quality gate (format, clippy `-D warnings`, unit/integration/model/golden tests, and bounded TLC):
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+PROPTEST_CASES=256 cargo test --workspace
 ```
-
-*(Full local server startup via `cp .env.example .env && cargo run -p vellum-server` lands in Phase 1.)*
 
 ## License
 
