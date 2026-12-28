@@ -910,8 +910,9 @@ impl Store {
         let rev_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO screen_revisions (
-                id, screen_id, revision, definition_json, data_json, author, note, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                id, screen_id, revision, definition_json, data_json, author, note, created_at,
+                kind, preset_name, dither, bit_depth
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 rev_id,
                 screen_id,
@@ -921,6 +922,10 @@ impl Store {
                 input.author.as_str(),
                 input.note,
                 now_str,
+                input.kind.as_str(),
+                input.preset_name,
+                input.dither.as_str(),
+                i64::from(input.bit_depth.as_u8()),
             ],
         )?;
 
@@ -983,8 +988,9 @@ impl Store {
 
         tx.execute(
             "INSERT INTO screen_revisions (
-                id, screen_id, revision, definition_json, data_json, author, note, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                id, screen_id, revision, definition_json, data_json, author, note, created_at,
+                kind, preset_name, dither, bit_depth
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 Uuid::new_v4().to_string(),
                 screen.id,
@@ -994,6 +1000,10 @@ impl Store {
                 author.as_str(),
                 note,
                 now_str,
+                screen.kind.as_str(),
+                screen.preset_name,
+                screen.dither.as_str(),
+                i64::from(screen.bit_depth.as_u8()),
             ],
         )?;
 
@@ -1037,7 +1047,8 @@ impl Store {
     ) -> Result<Vec<ScreenRevision>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, screen_id, revision, definition_json, data_json, author, note, created_at
+            "SELECT id, screen_id, revision, definition_json, data_json, author, note, created_at,
+                    kind, preset_name, dither, bit_depth
              FROM screen_revisions
              WHERE screen_id = ?1
              ORDER BY revision DESC
@@ -1049,7 +1060,7 @@ impl Store {
     }
 
     /// Restores a screen to `target_revision` by appending a NEW strictly monotonic revision
-    /// copying the target revision's `definition_json` and `data_json` (`INV-REV-01`).
+    /// copying the target revision's `definition_json`, `data_json`, and metadata (`INV-REV-01`).
     pub fn rollback_screen(
         &self,
         slug: &str,
@@ -1067,7 +1078,8 @@ impl Store {
 
         let target: ScreenRevision = tx
             .query_row(
-                "SELECT id, screen_id, revision, definition_json, data_json, author, note, created_at
+                "SELECT id, screen_id, revision, definition_json, data_json, author, note, created_at,
+                        kind, preset_name, dither, bit_depth
                  FROM screen_revisions
                  WHERE screen_id = ?1 AND revision = ?2",
                 params![screen.id, target_revision],
@@ -1080,24 +1092,38 @@ impl Store {
                 ))
             })?;
 
+        let restored_kind = target.kind.unwrap_or(screen.kind);
+        let restored_preset = if target.kind.is_some() {
+            target.preset_name.clone()
+        } else {
+            screen.preset_name.clone()
+        };
+        let restored_dither = target.dither.unwrap_or(screen.dither);
+        let restored_bit_depth = target.bit_depth.unwrap_or(screen.bit_depth);
+
         let next_rev = screen.current_revision + 1;
         let content_hash = compute_content_hash(
-            screen.kind,
-            screen.preset_name.as_deref(),
+            restored_kind,
+            restored_preset.as_deref(),
             &target.definition_json,
             &target.data_json,
-            screen.dither,
-            screen.bit_depth,
+            restored_dither,
+            restored_bit_depth,
         );
         let effective_note =
             note.or_else(|| Some(format!("Rollback to revision {target_revision}")));
 
         tx.execute(
             "UPDATE screens
-             SET definition_json = ?1, data_json = ?2, current_revision = ?3,
-                 content_hash = ?4, updated_at = ?5
-             WHERE id = ?6",
+             SET kind = ?1, preset_name = ?2, dither = ?3, bit_depth = ?4,
+                 definition_json = ?5, data_json = ?6, current_revision = ?7,
+                 content_hash = ?8, updated_at = ?9
+             WHERE id = ?10",
             params![
+                restored_kind.as_str(),
+                restored_preset,
+                restored_dither.as_str(),
+                i64::from(restored_bit_depth.as_u8()),
                 target.definition_json,
                 target.data_json,
                 next_rev,
@@ -1109,8 +1135,9 @@ impl Store {
 
         tx.execute(
             "INSERT INTO screen_revisions (
-                id, screen_id, revision, definition_json, data_json, author, note, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                id, screen_id, revision, definition_json, data_json, author, note, created_at,
+                kind, preset_name, dither, bit_depth
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 Uuid::new_v4().to_string(),
                 screen.id,
@@ -1120,11 +1147,19 @@ impl Store {
                 author.as_str(),
                 effective_note,
                 now_str,
+                restored_kind.as_str(),
+                restored_preset,
+                restored_dither.as_str(),
+                i64::from(restored_bit_depth.as_u8()),
             ],
         )?;
 
         tx.commit()?;
 
+        screen.kind = restored_kind;
+        screen.preset_name = restored_preset;
+        screen.dither = restored_dither;
+        screen.bit_depth = restored_bit_depth;
         screen.definition_json = target.definition_json;
         screen.data_json = target.data_json;
         screen.current_revision = next_rev;
@@ -1178,6 +1213,20 @@ impl Store {
             }
         }
 
+        let now_str = fmt_ts(Utc::now());
+        // Clear any active webhook auto-alert and revoke webhook tokens scoped to this screen
+        // so deleted screens never leave orphaned alerts pinning devices or dangling tokens.
+        let webhook_alert_key = format!("webhook:{slug}");
+        tx.execute(
+            "UPDATE alert_pins SET cleared_at = ?1
+             WHERE key = ?2 AND cleared_at IS NULL",
+            params![now_str, webhook_alert_key],
+        )?;
+        tx.execute(
+            "UPDATE tokens SET revoked_at = ?1
+             WHERE scope = 'webhook' AND screen_slug = ?2 AND revoked_at IS NULL",
+            params![now_str, slug],
+        )?;
         tx.execute("DELETE FROM screens WHERE id = ?1", params![screen_id])?;
         tx.commit()?;
         Ok(())
@@ -1316,12 +1365,33 @@ impl Store {
         Ok(())
     }
 
+    /// Updates `screens.rendered_hash` only when `screens.content_hash` still matches
+    /// `expected_content_hash`, preventing a slower concurrent render from overwriting a
+    /// newer revision's hash.
+    pub fn update_default_rendered_hash_if_content_matches(
+        &self,
+        screen_id: &str,
+        expected_content_hash: &str,
+        png_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let now_str = fmt_ts(now);
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE screens SET rendered_hash = ?1, rendered_at = ?2
+             WHERE id = ?3 AND content_hash = ?4",
+            params![png_hash, now_str, screen_id, expected_content_hash],
+        )?;
+        Ok(changed > 0)
+    }
+
     // -------------------------------------------------------------------------
     // Webhooks (INV-WH-01, INV-REV-01)
     // -------------------------------------------------------------------------
 
     /// Updates `screens.data_json` and `screens.content_hash` in place WITHOUT appending
-    /// a `screen_revisions` row (`INV-REV-01`).
+    /// a `screen_revisions` row (`INV-REV-01`). Computes `content_hash` inside the
+    /// `BEGIN IMMEDIATE` transaction from the locked screen row to prevent TOCTOU races.
     ///
     /// If `screen.auto_alert == true` and `data_json["down_count"]` is present:
     /// - `down_count > 0` upserts ONLY `key = "webhook:<slug>"`.
@@ -1330,7 +1400,6 @@ impl Store {
         &self,
         slug: &str,
         data_json: &str,
-        content_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<WebhookPushResult, StoreError> {
         let payload: serde_json::Value = serde_json::from_str(data_json)?;
@@ -1341,6 +1410,15 @@ impl Store {
 
         let mut screen = query_screen_by_slug(&tx, slug)?
             .ok_or_else(|| StoreError::NotFound(format!("screen '{slug}' not found")))?;
+
+        let content_hash = compute_content_hash(
+            screen.kind,
+            screen.preset_name.as_deref(),
+            &screen.definition_json,
+            data_json,
+            screen.dither,
+            screen.bit_depth,
+        );
 
         tx.execute(
             "UPDATE screens SET data_json = ?1, content_hash = ?2, updated_at = ?3 WHERE id = ?4",
@@ -1390,7 +1468,7 @@ impl Store {
         tx.commit()?;
 
         screen.data_json = data_json.to_owned();
-        screen.content_hash = content_hash.to_owned();
+        screen.content_hash = content_hash;
         screen.updated_at = now;
 
         Ok(WebhookPushResult {
@@ -1408,9 +1486,17 @@ impl Store {
         input: UpsertAlertPinInput,
         now: DateTime<Utc>,
     ) -> Result<AlertPin, StoreError> {
-        if input.key.trim().is_empty() {
+        let key_trimmed = input.key.trim();
+        if key_trimmed.is_empty() {
             return Err(StoreError::InvalidInput(
                 "alert pin key cannot be empty".to_owned(),
+            ));
+        }
+        let lower_key = key_trimmed.to_ascii_lowercase();
+        if lower_key.starts_with("webhook:") || lower_key.starts_with("battery:") {
+            return Err(StoreError::InvalidInput(
+                "alert pin keys starting with 'webhook:' or 'battery:' are reserved for system alerts"
+                    .to_owned(),
             ));
         }
         let pin_id = Uuid::new_v4().to_string();
@@ -1716,11 +1802,10 @@ impl Store {
         let candidate_hash = sha256_hex(plaintext_token.as_bytes());
         let now_str = fmt_ts(now);
 
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
+        // Read candidates first without acquiring a write lock on invalid tokens.
+        let conn = self.lock()?;
         let candidates: Vec<(TokenRecord, String)> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT id, name, scope, screen_slug, last_used_at, created_at, revoked_at, token_hash
                  FROM tokens
                  WHERE scope = ?1 AND revoked_at IS NULL",
@@ -1751,11 +1836,15 @@ impl Store {
             ));
         };
 
-        tx.execute(
-            "UPDATE tokens SET last_used_at = ?1 WHERE id = ?2",
+        let updated = conn.execute(
+            "UPDATE tokens SET last_used_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
             params![now_str, record.id],
         )?;
-        tx.commit()?;
+        if updated == 0 {
+            return Err(StoreError::Unauthorized(
+                "invalid or revoked token".to_owned(),
+            ));
+        }
 
         record.last_used_at = Some(now);
         Ok(record)
@@ -2581,10 +2670,21 @@ fn row_to_revision(row: &Row<'_>) -> rusqlite::Result<ScreenRevision> {
     let author = RevisionAuthor::parse(&author_s).ok_or_else(|| {
         rusqlite::Error::InvalidColumnType(5, author_s, rusqlite::types::Type::Text)
     })?;
+    let kind_opt: Option<String> = row.get(8)?;
+    let kind = kind_opt.as_deref().and_then(ScreenKind::parse);
+    let preset_name: Option<String> = row.get(9)?;
+    let dither_opt: Option<String> = row.get(10)?;
+    let dither = dither_opt.as_deref().and_then(DitherMode::parse);
+    let bd_opt: Option<u8> = row.get(11)?;
+    let bit_depth = bd_opt.and_then(|v| BitDepth::from_u8(v).ok());
     Ok(ScreenRevision {
         id: row.get(0)?,
         screen_id: row.get(1)?,
         revision: row.get(2)?,
+        kind,
+        preset_name,
+        dither,
+        bit_depth,
         definition_json: row.get(3)?,
         data_json: row.get(4)?,
         author,

@@ -18,8 +18,7 @@ use vellum_core::{ALERT_MAX_REFRESH_SECS, DAYS_MASK_ALL, DEFAULT_CRITICAL_BATTER
 
 use crate::{
     RegisterDeviceInput, SetPlaylistInput, SetPlaylistItemInput, Store, StoreError, TelemetryInput,
-    UpsertAlertPinInput, UpsertScreenInput, WebhookAlertAction, compute_content_hash,
-    constant_time_eq_hex, sha256_hex,
+    UpsertAlertPinInput, UpsertScreenInput, WebhookAlertAction, constant_time_eq_hex, sha256_hex,
 };
 
 fn base_time() -> DateTime<Utc> {
@@ -510,18 +509,42 @@ fn model_revisions_rollback_delete_guard_and_webhook_invariants() {
         )
         .unwrap();
 
+    // Manual alerts cannot overwrite reserved webhook:* or battery:* namespaces (INV-WH-01)
+    assert!(matches!(
+        store.upsert_alert_pin(
+            UpsertAlertPinInput {
+                device_id: None,
+                key: "webhook:homelab".to_owned(),
+                title: "Spoof".to_owned(),
+                message: "Should fail".to_owned(),
+                severity: AlertSeverity::Critical,
+                screen_id: None,
+                expires_at: None,
+            },
+            now,
+        ),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.upsert_alert_pin(
+            UpsertAlertPinInput {
+                device_id: None,
+                key: "battery:dev-1".to_owned(),
+                title: "Spoof".to_owned(),
+                message: "Should fail".to_owned(),
+                severity: AlertSeverity::Critical,
+                screen_id: None,
+                expires_at: None,
+            },
+            now,
+        ),
+        Err(StoreError::InvalidInput(_))
+    ));
+
     // Webhook down_count=2 updates data_json in place (NO new revision!) and upserts webhook:homelab
     let down_json = r#"{"down_count":2}"#;
-    let down_hash = compute_content_hash(
-        s4.kind,
-        s4.preset_name.as_deref(),
-        &s4.definition_json,
-        down_json,
-        s4.dither,
-        s4.bit_depth,
-    );
     let wh_down = store
-        .apply_webhook_push("homelab", down_json, &down_hash, now + Duration::minutes(4))
+        .apply_webhook_push("homelab", down_json, now + Duration::minutes(4))
         .unwrap();
     assert_eq!(wh_down.screen.current_revision, 4); // INV-REV-01: unchanged
     assert_eq!(
@@ -532,17 +555,10 @@ fn model_revisions_rollback_delete_guard_and_webhook_invariants() {
 
     // Webhook down_count=0 clears ONLY webhook:homelab (INV-WH-01)
     let ok_json = r#"{"down_count":0}"#;
-    let ok_hash = compute_content_hash(
-        s4.kind,
-        s4.preset_name.as_deref(),
-        &s4.definition_json,
-        ok_json,
-        s4.dither,
-        s4.bit_depth,
-    );
     let wh_ok = store
-        .apply_webhook_push("homelab", ok_json, &ok_hash, now + Duration::minutes(5))
+        .apply_webhook_push("homelab", ok_json, now + Duration::minutes(5))
         .unwrap();
+    let ok_hash = wh_ok.screen.content_hash.clone();
     assert_eq!(wh_ok.screen.current_revision, 4);
     assert_eq!(
         wh_ok.auto_alert_action,
@@ -612,9 +628,80 @@ fn model_revisions_rollback_delete_guard_and_webhook_invariants() {
         Some("aaaaaaaaaaaaaaaa")
     );
 
-    // Delete with force=true succeeds
+    // Re-trigger webhook:homelab alert and create scoped webhook token, then delete screen:
+    // deletion must atomically clear webhook:homelab alert AND revoke scoped webhook tokens.
+    let wh_tok = store
+        .create_token("homelab-wh", TokenScope::Webhook, Some("homelab"), now)
+        .unwrap();
+    store
+        .apply_webhook_push("homelab", down_json, now + Duration::minutes(7))
+        .unwrap();
+    assert!(
+        store
+            .list_active_alerts(None, now + Duration::minutes(8))
+            .unwrap()
+            .iter()
+            .any(|a| a.key == "webhook:homelab")
+    );
+
+    // Verify rollback restores kind/preset/dither/bit_depth metadata across kind changes
+    let mut svg_in = sample_screen_input("kind-test", r#"{"v":1}"#, r#"{}"#, false);
+    svg_in.kind = ScreenKind::Dsl;
+    svg_in.dither = DitherMode::Threshold;
+    svg_in.bit_depth = BitDepth::One;
+    let kt1 = store.upsert_screen(svg_in, now).unwrap();
+    assert_eq!(kt1.kind, ScreenKind::Dsl);
+
+    let mut kt2_in = sample_screen_input(
+        "kind-test",
+        r#"{"svg":"<svg viewBox='0 0 10 10'/>"}"#,
+        r#"{}"#,
+        false,
+    );
+    kt2_in.kind = ScreenKind::Svg;
+    kt2_in.dither = DitherMode::Atkinson;
+    kt2_in.bit_depth = BitDepth::Two;
+    let kt2 = store
+        .upsert_screen(kt2_in, now + Duration::minutes(1))
+        .unwrap();
+    assert_eq!(kt2.kind, ScreenKind::Svg);
+    assert_eq!(kt2.bit_depth, BitDepth::Two);
+
+    let kt3 = store
+        .rollback_screen(
+            "kind-test",
+            1,
+            RevisionAuthor::Mcp,
+            None,
+            now + Duration::minutes(2),
+        )
+        .unwrap();
+    assert_eq!(kt3.current_revision, 3);
+    assert_eq!(kt3.kind, ScreenKind::Dsl);
+    assert_eq!(kt3.dither, DitherMode::Threshold);
+    assert_eq!(kt3.bit_depth, BitDepth::One);
+    assert_eq!(kt3.definition_json, r#"{"v":1}"#);
+
+    // Delete with force=true succeeds and cleans up webhook alert + scoped token
     store.delete_screen("homelab", true).unwrap();
     assert!(store.get_screen_by_slug("homelab").unwrap().is_none());
+    assert!(
+        !store
+            .list_active_alerts(None, now + Duration::minutes(9))
+            .unwrap()
+            .iter()
+            .any(|a| a.key == "webhook:homelab")
+    );
+    assert!(
+        store
+            .verify_token(
+                &wh_tok.plaintext_token,
+                TokenScope::Webhook,
+                Some("homelab"),
+                now + Duration::minutes(9),
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -1039,17 +1126,8 @@ proptest! {
                         .collect();
 
                     let payload = format!(r#"{{"down_count":{down_count}}}"#);
-                    let cur = store.get_screen_by_slug("primary").unwrap().unwrap();
-                    let hash = compute_content_hash(
-                        cur.kind,
-                        cur.preset_name.as_deref(),
-                        &cur.definition_json,
-                        &payload,
-                        cur.dither,
-                        cur.bit_depth,
-                    );
                     let res = store
-                        .apply_webhook_push("primary", &payload, &hash, now)
+                        .apply_webhook_push("primary", &payload, now)
                         .unwrap();
 
                     // INV-REV-01: webhook push NEVER increments revision

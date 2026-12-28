@@ -237,9 +237,19 @@ const MIGRATIONS: &[Migration] = &[
             ON oauth_tokens (revoked_at, expires_at);
     "#,
     },
+    Migration {
+        version: 3,
+        name: "0003_revision_metadata",
+        sql: r#"
+        ALTER TABLE screen_revisions ADD COLUMN kind TEXT;
+        ALTER TABLE screen_revisions ADD COLUMN preset_name TEXT;
+        ALTER TABLE screen_revisions ADD COLUMN dither TEXT;
+        ALTER TABLE screen_revisions ADD COLUMN bit_depth INTEGER;
+    "#,
+    },
 ];
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(

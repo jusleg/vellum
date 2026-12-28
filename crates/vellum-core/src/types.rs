@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_CANVAS_DIM, MIN_CANVAS_DIM};
+use crate::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_CANVAS_DIM, MAX_CANVAS_PIXELS, MIN_CANVAS_DIM};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[repr(u8)]
@@ -311,6 +311,14 @@ pub struct ScreenRevision {
     pub id: String,
     pub screen_id: String,
     pub revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ScreenKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dither: Option<DitherMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<BitDepth>,
     pub definition_json: String,
     pub data_json: String,
     pub author: RevisionAuthor,
@@ -376,6 +384,15 @@ pub fn validate_dimensions(width: u32, height: u32) -> Result<(), CoreError> {
             height,
             min: MIN_CANVAS_DIM,
             max: MAX_CANVAS_DIM,
+        });
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels > MAX_CANVAS_PIXELS {
+        return Err(CoreError::CanvasAreaTooLarge {
+            width,
+            height,
+            pixels,
+            max_pixels: MAX_CANVAS_PIXELS,
         });
     }
     Ok(())

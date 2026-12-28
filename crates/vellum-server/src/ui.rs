@@ -315,7 +315,7 @@ async fn handle_pin_alert(
         .ttl_minutes
         .as_deref()
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .filter(|m| *m > 0)
+        .filter(|m| (1..=525_600).contains(m))
         .map(|m| now + Duration::minutes(m));
 
     match state.store.upsert_alert_pin(
@@ -450,9 +450,12 @@ async fn handle_render_screen(
                     &png.sha256,
                     now,
                 );
-                let _ = state
-                    .store
-                    .update_default_rendered_hash(&screen.id, &png.sha256, now);
+                let _ = state.store.update_default_rendered_hash_if_content_matches(
+                    &screen.id,
+                    &screen.content_hash,
+                    &png.sha256,
+                    now,
+                );
             }
             redirect_flash(
                 &format!("/ui/screens/{slug}"),
@@ -510,7 +513,10 @@ async fn handle_delete_screen(
         return resp;
     }
     match state.store.delete_screen(&slug, false) {
-        Ok(()) => redirect_flash("/", Some(&format!("Deleted screen '{slug}'")), None),
+        Ok(()) => {
+            state.refresh_active_alert_metrics(Utc::now());
+            redirect_flash("/", Some(&format!("Deleted screen '{slug}'")), None)
+        }
         Err(err) => redirect_flash("/", None, Some(&err.to_string())),
     }
 }

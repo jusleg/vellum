@@ -16,6 +16,14 @@ pub enum CoreError {
         max: u32,
     },
 
+    #[error("canvas area {width}x{height} ({pixels} px) exceeds maximum {max_pixels} pixels")]
+    CanvasAreaTooLarge {
+        width: u32,
+        height: u32,
+        pixels: u64,
+        max_pixels: u64,
+    },
+
     #[error("invalid bit depth {0}: only 1 or 2 bits per pixel are supported")]
     InvalidBitDepth(u8),
 

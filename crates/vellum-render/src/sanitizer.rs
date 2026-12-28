@@ -17,6 +17,8 @@ use crate::error::RenderError;
 
 const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SVG_NODES: usize = 25_000;
+const MAX_SVG_DEPTH: usize = 48;
+const MAX_SVG_USE_ELEMENTS: usize = 64;
 
 const ALLOWED_ELEMENTS: &[&str] = &[
     "svg",
@@ -164,26 +166,54 @@ pub fn sanitize_svg(input: &str) -> Result<String, RenderError> {
     }
 
     let mut out = String::with_capacity(input.len().min(64 * 1024));
-    serialize_node(root, true, &mut out);
+    let mut use_count = 0usize;
+    serialize_node(root, true, 0, false, &mut use_count, &mut out)?;
     Ok(out)
 }
 
-fn serialize_node(node: Node<'_, '_>, is_root: bool, out: &mut String) {
+fn serialize_node(
+    node: Node<'_, '_>,
+    is_root: bool,
+    depth: usize,
+    in_reusable_def: bool,
+    use_count: &mut usize,
+    out: &mut String,
+) -> Result<(), RenderError> {
+    if depth > MAX_SVG_DEPTH {
+        return Err(RenderError::UnsafeSvg(format!(
+            "SVG element nesting exceeds maximum depth of {MAX_SVG_DEPTH}"
+        )));
+    }
+
     if node.is_text() {
         if let Some(text) = node.text() {
             write_escaped_text(text, out);
         }
-        return;
+        return Ok(());
     }
 
     if !node.is_element() {
-        return;
+        return Ok(());
     }
 
     let tag = node.tag_name().name();
     if !ALLOWED_ELEMENTS.contains(&tag) {
         // Strip disallowed element and its entire subtree.
-        return;
+        return Ok(());
+    }
+
+    if tag == "use" {
+        if in_reusable_def {
+            return Err(RenderError::UnsafeSvg(
+                "nested <use> inside <defs> or <symbol> is forbidden".to_owned(),
+            ));
+        }
+        *use_count += 1;
+        if *use_count > MAX_SVG_USE_ELEMENTS {
+            return Err(RenderError::UnsafeSvg(format!(
+                "SVG exceeds maximum of {MAX_SVG_USE_ELEMENTS} <use> elements"
+            )));
+        }
     }
 
     if tag == "style" {
@@ -197,7 +227,7 @@ fn serialize_node(node: Node<'_, '_>, is_root: bool, out: &mut String) {
             write_escaped_text(&css, out);
             out.push_str("</style>");
         }
-        return;
+        return Ok(());
     }
 
     out.push('<');
@@ -208,6 +238,7 @@ fn serialize_node(node: Node<'_, '_>, is_root: bool, out: &mut String) {
     }
 
     let mut emitted_href = false;
+    let mut emitted_attrs: Vec<&str> = Vec::new();
     for attr in node.attributes() {
         let name = attr.name();
         let lower_name = name.to_ascii_lowercase();
@@ -217,8 +248,9 @@ fn serialize_node(node: Node<'_, '_>, is_root: bool, out: &mut String) {
             continue;
         }
 
-        // Normalize xlink:href to SVG2 href if local fragment only.
-        if name == "href" || (attr.namespace().is_some() && name == "href") {
+        // Normalize xlink:href to SVG2 href if local fragment only; drop all other
+        // namespaced attributes so duplicate/smuggled attributes cannot be emitted.
+        if name == "href" {
             if !emitted_href && is_safe_local_fragment(attr.value()) {
                 out.push_str(r#" href=""#);
                 write_escaped_attr(attr.value().trim(), out);
@@ -227,8 +259,11 @@ fn serialize_node(node: Node<'_, '_>, is_root: bool, out: &mut String) {
             }
             continue;
         }
+        if attr.namespace().is_some() {
+            continue;
+        }
 
-        if !ALLOWED_ATTRS.contains(&name) {
+        if !ALLOWED_ATTRS.contains(&name) || emitted_attrs.contains(&name) {
             continue;
         }
 
@@ -241,6 +276,7 @@ fn serialize_node(node: Node<'_, '_>, is_root: bool, out: &mut String) {
             continue;
         }
 
+        emitted_attrs.push(name);
         out.push(' ');
         out.push_str(name);
         out.push_str("=\"");
@@ -258,16 +294,25 @@ fn serialize_node(node: Node<'_, '_>, is_root: bool, out: &mut String) {
 
     if !has_children {
         out.push_str("/>");
-        return;
+        return Ok(());
     }
 
+    let child_in_reusable_def = in_reusable_def || matches!(tag, "defs" | "symbol");
     out.push('>');
     for child in node.children() {
-        serialize_node(child, false, out);
+        serialize_node(
+            child,
+            false,
+            depth + 1,
+            child_in_reusable_def,
+            use_count,
+            out,
+        )?;
     }
     out.push_str("</");
     out.push_str(tag);
     out.push('>');
+    Ok(())
 }
 
 fn is_safe_local_fragment(raw: &str) -> bool {
@@ -340,32 +385,15 @@ fn is_safe_attr_value(val: &str) -> bool {
 }
 
 fn is_safe_css(css: &str) -> bool {
-    // Disallow CSS backslash escapes which could smuggle `@import` or `url(...)`.
-    if css.contains('\\') {
+    // Disallow CSS backslash escapes, CSS comments (`/*`/`*/` which can be smuggled
+    // inside string literals to desync scanners), and `@`-rules (`@import`, `@font-face`).
+    if css.contains('\\') || css.contains("/*") || css.contains("*/") || css.contains('@') {
         return false;
     }
-    // Strip CSS /* ... */ comments before scanning.
-    let stripped = strip_css_comments(css);
-    if contains_forbidden_scheme_or_token(&stripped) {
+    if contains_forbidden_scheme_or_token(css) {
         return false;
     }
-    all_css_urls_are_local_fragments(&stripped)
-}
-
-fn strip_css_comments(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        rest = &rest[start + 2..];
-        if let Some(end) = rest.find("*/") {
-            rest = &rest[end + 2..];
-        } else {
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
+    all_css_urls_are_local_fragments(css)
 }
 
 pub(crate) fn write_escaped_text(text: &str, out: &mut String) {

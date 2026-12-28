@@ -546,6 +546,106 @@ fn render_image_enforces_max_image_bytes() {
 }
 
 #[test]
+fn sanitizer_blocks_css_quote_smuggling_and_comments() {
+    // Classic quote-smuggled `/*` comment inside CSS string literal must not bypass URL checks.
+    let smuggled = r##"<svg viewBox="0 0 100 100">
+        <rect x="0" y="0" width="100" height="100" style="font-family:'/*';fill:url(https://evil.example/x);"/>
+    </svg>"##;
+    let clean = sanitize_svg(smuggled).expect("sanitize quote-smuggled style");
+    assert!(!clean.to_ascii_lowercase().contains("evil.example"));
+    assert!(!clean.contains("style="));
+
+    let style_block_smuggle = r##"<svg viewBox="0 0 100 100">
+        <style>.a { content: '/*'; fill: url(https://evil.example/y); }</style>
+        <rect class="a" x="0" y="0" width="100" height="100"/>
+    </svg>"##;
+    let clean2 = sanitize_svg(style_block_smuggle).expect("sanitize style block");
+    assert!(!clean2.to_ascii_lowercase().contains("evil.example"));
+    assert!(!clean2.contains("<style"));
+}
+
+#[test]
+fn sanitizer_blocks_deep_nesting_and_use_billion_laughs() {
+    // Deep nesting (> 48) must return an error instead of risking stack overflow.
+    let mut deep = String::from(r#"<svg viewBox="0 0 100 100">"#);
+    for _ in 0..64 {
+        deep.push_str("<g>");
+    }
+    deep.push_str(r#"<rect width="10" height="10"/>"#);
+    for _ in 0..64 {
+        deep.push_str("</g>");
+    }
+    deep.push_str("</svg>");
+    assert!(
+        sanitize_svg(&deep).is_err(),
+        "deeply nested SVG must be rejected"
+    );
+
+    // Nested <use> inside <defs> (billion-laughs DAG) must be rejected.
+    let use_bomb = r##"<svg viewBox="0 0 100 100">
+        <defs>
+            <g id="a"><rect width="10" height="10"/></g>
+            <g id="b"><use href="#a"/><use href="#a"/><use href="#a"/></g>
+        </defs>
+        <use href="#b"/>
+    </svg>"##;
+    assert!(
+        sanitize_svg(use_bomb).is_err(),
+        "nested <use> inside <defs> must be rejected"
+    );
+}
+
+#[test]
+fn sanitizer_drops_non_xlink_namespaced_attrs() {
+    let svg = r##"<svg viewBox="0 0 100 100" xmlns:foo="http://example.com/foo">
+        <rect x="0" y="0" width="100" height="100" fill="#000" foo:fill="#fff"/>
+    </svg>"##;
+    let clean = sanitize_svg(svg).expect("sanitize namespaced attr");
+    // Must not emit duplicate `fill=` attributes (which would produce invalid XML).
+    assert_eq!(clean.matches("fill=").count(), 1, "clean svg: {clean}");
+    let renderer = Renderer::new();
+    renderer
+        .render_svg(&clean, RenderTarget::default())
+        .expect("sanitized SVG must remain valid XML");
+}
+
+#[test]
+fn render_blocks_decompression_bomb_and_oversized_canvas_area() {
+    let renderer = Renderer::new();
+    // 4096×4096 = 16.7M pixels exceeds MAX_CANVAS_PIXELS (4M) and must be rejected.
+    assert!(
+        RenderTarget::new(4096, 4096, BitDepth::One, DitherMode::Atkinson).is_err(),
+        "4096x4096 render target must be rejected"
+    );
+    // 1872×1404 (2.63M pixels) remains allowed.
+    assert!(RenderTarget::new(1872, 1404, BitDepth::Two, DitherMode::Atkinson).is_ok());
+
+    // Build a tiny compressed PNG whose header claims 6000×6000 pixels (decompression bomb).
+    let mut bomb = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bomb, 6000, 6000);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::One);
+        let mut writer = enc.write_header().expect("write bomb header");
+        let row_bytes = 6000usize.div_ceil(8);
+        let zeros = vec![0u8; row_bytes * 6000];
+        writer.write_image_data(&zeros).expect("write bomb data");
+    }
+    assert!(
+        bomb.len() < MAX_IMAGE_BYTES,
+        "compressed bomb should be well under MAX_IMAGE_BYTES (was {} bytes)",
+        bomb.len()
+    );
+    let err = renderer
+        .render_image(&bomb, RenderTarget::default())
+        .expect_err("6000x6000 PNG decompression bomb must be rejected");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected decode limit error: {err}"
+    );
+}
+
+#[test]
 fn render_alert_pin_domain_struct_and_empty_fallback() {
     let renderer = Renderer::new();
     let target = RenderTarget::default();
