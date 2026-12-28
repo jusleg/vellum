@@ -5,11 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  rust-verify:
+    name: Rust Verify (fmt, clippy, tests, models, goldens)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,5 +29,78 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
+      - name: Workspace tests & executable models
+        env:
+          PROPTEST_CASES: "256"
         run: cargo test --workspace
+      - name: Upload e-ink golden diffs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eink-golden-diffs
+          path: target/eink-diff/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  tla-verify:
+    name: TLA+ Model Check (Scheduler)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for Scheduler.tla
+        id: spec
+        run: |
+          if [ -f specs/tla/Scheduler.tla ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache tla2tools.jar
+        if: steps.spec.outputs.exists == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .artifacts/tla2tools.jar
+          key: tla2tools-v1.8.0
+      - name: Download pinned tla2tools.jar (v1.8.0)
+        if: steps.spec.outputs.exists == 'true'
+        run: |
+          if [ ! -f .artifacts/tla2tools.jar ]; then
+            mkdir -p .artifacts
+            curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" -o .artifacts/tla2tools.jar
+          fi
+      - name: Run TLC on Scheduler.tla
+        if: steps.spec.outputs.exists == 'true'
+        run: |
+          java -XX:+UseParallelGC -cp .artifacts/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -metadir .artifacts/tla-states \
+            -config specs/tla/Scheduler.cfg \
+            specs/tla/Scheduler.tla
+      - name: Upload TLC state/counterexample on failure
+        if: failure() && steps.spec.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tla-counterexample
+          path: |
+            .artifacts/tla-states/
+            specs/tla/*.dump
+          if-no-files-found: ignore
+          retention-days: 14
+
+  ci-gate:
+    name: CI Gate
+    needs: [rust-verify, tla-verify]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all applicable checks
+        run: |
+          if [[ "${{ needs.rust-verify.result }}" != "success" ]]; then
+            echo "rust-verify failed (${{ needs.rust-verify.result }})"
+            exit 1
+          fi
+          if [[ "${{ needs.tla-verify.result }}" != "success" && "${{ needs.tla-verify.result }}" != "skipped" ]]; then
+            echo "tla-verify failed (${{ needs.tla-verify.result }})"
+            exit 1
+          fi
+          echo "All applicable verification checks passed."

@@ -97,10 +97,10 @@ Vellum implements the standard TRMNL BYOS device endpoints:
 
 ## 4. Three-Mode Pure-Rust Renderer (`vellum-render`)
 
-Target canvas: **`800 × 480`** (configurable per device model), outputting **1-bit (2-level) or 2-bit (4-level) grayscale PNG**.
+Target canvas: **device-driven dimensions** (default **`800 × 480`** for TRMNL OG, dynamically scaled from each device's `Width`/`Height` headers or stored profile — e.g. TRMNL X `1680×1264`, portrait, or custom DIY e-ink panels), outputting **1-bit (2-level) or 2-bit (4-level) grayscale PNG**.
 
 ### Embedded Fonts
-Bundle crisp open-licensed fonts directly in the binary via `include_bytes!`:
+Bundle crisp open-licensed fonts directly in the binary via `include_bytes!` and construct `fontdb::Database::new()` **without** `load_system_fonts()` (mapping `sans-serif` and `monospace` explicitly to the bundled fonts). This guarantees zero OS font dependencies in minimal `scratch`/`distroless` containers and bit-for-bit identical rendering across macOS, Linux, and CI:
 - Primary sans (e.g., Inter / IBM Plex Sans Bold & Regular)
 - Tabular monospace (e.g., JetBrains Mono / IBM Plex Mono Bold & Regular)
 
@@ -184,12 +184,19 @@ Tables (versioned SQL migrations run automatically at startup):
 ## 6. Smart Scheduler Algorithm
 
 On `GET /api/display` for device `D` at local wall-clock time `T`:
-1. **Alert override check:** Query active, unexpired `alert_pins` matching `D` (or global), ordered by severity (`critical` > `warn`), newest first.
-   - If found: render/return the alert screen immediately and set `refresh_rate = min(device.default_refresh_secs, 300)` (check back every 5m while an outage is active).
+1. **Alert override check:** Query active, unexpired `alert_pins` (`cleared_at IS NULL AND (expires_at IS NULL OR expires_at > T)`) matching `D` or global (`device_id IS NULL`), ordered deterministically by: `severity DESC` (`critical` > `warn`), `device_id IS NOT NULL DESC` (device-specific beats global on tie), `created_at DESC`, `id DESC`.
+   - If found: render/return the alert screen immediately, **do not advance `playlist.cursor_index`**, and set `refresh_rate = min(device.default_refresh_secs, 300)` (check back every 5m while an outage is active).
 2. **Low-battery guard:** If `Battery-Voltage` header is present and `< VELLUM_LOW_BATTERY_VOLTS` (default `3.45`), optionally surface a subtle low-battery badge or raise a `warn` alert pin.
-3. **Time-window playlist filtering:** Load enabled `playlist_items` for `D` whose `days_mask` includes `T.weekday()` and whose `[start_hour, end_hour)` window includes `T.hour()` (null window = always eligible). Fallback to all enabled items if none match.
-4. **Round-robin advance:** Pick item at `cursor_index % eligible.len()`, advance `cursor_index` atomically in SQLite.
-5. **Quiet-hours adaptive refresh:** If `T.hour()` is within `[quiet_start_hour, quiet_end_hour)`, return `quiet_refresh_secs` (e.g. `3600`); otherwise `default_refresh_secs` (e.g. `900`).
+3. **Time-window playlist filtering:** Load enabled `playlist_items` for `D` whose `days_mask` includes `T.weekday()` and whose `[start_hour, end_hour)` window includes `T.hour()`:
+   - `start_hour IS NULL AND end_hour IS NULL` → always eligible.
+   - `start_hour < end_hour` → active iff `hour >= start_hour && hour < end_hour`.
+   - `start_hour > end_hour` (midnight wrap, e.g. `22..06`) → active iff `hour >= start_hour || hour < end_hour`.
+   - `start_hour == end_hour` → inactive (zero-width window).
+   - Fallback to all enabled items if no time-windowed item matches.
+   - **Empty / zero-enabled playlist:** Return a deterministic built-in fallback screen (`kind = system`) without advancing `cursor_index` or erroring.
+4. **Atomic round-robin advance:** Inside a single SQLite `BEGIN IMMEDIATE` transaction, pick item at `cursor_index % eligible.len()` and persist `(cursor_index + 1) % eligible.len()` so concurrent wakes never double-serve or corrupt the cursor.
+5. **Quiet-hours adaptive refresh:** Apply the same `[quiet_start_hour, quiet_end_hour)` wrap-around rule (`NULL` disables quiet hours). If active, return `quiet_refresh_secs` (e.g. `3600`); otherwise `default_refresh_secs` (e.g. `900`).
+6. **Unconditional firmware safety (`INV-FW-01`):** Every code path MUST emit `"update_firmware": false` and `"reset_firmware": false`.
 
 ---
 
@@ -198,7 +205,7 @@ On `GET /api/display` for device `D` at local wall-clock time `T`:
 - **Auth:** `Authorization: Bearer <token>` matching a non-revoked `tokens` row with `scope = 'webhook'` AND `screen_slug = :slug`.
 - **Body:** Arbitrary JSON payload (max `128 KiB`) stored in `screens.data_json`.
 - **Auto-alert hook (optional):** If payload includes `"down_count": N` with `N > 0` and screen has `auto_alert: true`, automatically upserts an `alert_pin` (`key = "webhook:<slug>"`); when `down_count == 0`, clears it automatically!
-- **Render:** Immediately re-renders the screen synchronously (`<20 ms` in Rust!), saves new content-addressed PNG, updates `screens.rendered_hash`.
+- **Render:** Immediately re-renders the screen synchronously (`< 25 ms` local `--release` target), saves new content-addressed PNG, updates `screens.rendered_hash`.
 - **Response:** `200 OK` with `{ "slug": "...", "rendered_hash": "...", "render_ms": 12 }`.
 
 ---

@@ -25,7 +25,7 @@ The Cargo workspace is partitioned so multiple agents can work in parallel with 
 
 - **Track E (`deploy/` + Verification & Cutover):**
   - Multi-stage minimal `Dockerfile` (multi-arch `amd64`/`arm64`), `compose.example.yaml`, starter Grafana dashboard JSON for `vellum_*` metrics.
-  - Visual verification of all rendered `800×480` PNGs, memory benchmark (`< 20 MiB` RSS), and side-by-side shadow deployment before cutting over `trmnl-01`.
+  - Visual verification of all rendered PNGs (default `800×480` + alternate device dimensions), memory benchmark (`< 25 MiB` RSS hard ceiling, `~10–15 MiB` target), and side-by-side shadow deployment before device cutover.
 
 ## Milestones
 
@@ -33,5 +33,5 @@ The Cargo workspace is partitioned so multiple agents can work in parallel with 
 - [ ] **Phase 1 (MVP):** TRMNL protocol + SQLite + pure-Rust renderer + webhooks + `/metrics` + 3 built-in homelab/weather screens.
 - [ ] **Phase 2 (AI & Smart Scheduling):** `/mcp` server + alert pinning + quiet hours + raw SVG & Atkinson raster passthrough.
 - [ ] **Phase 3 (Admin UI & OIDC):** Embedded Web UI behind generic OIDC (PKCE `S256` + group allowlist).
-- [ ] **Phase 4 (Shadow Deploy & Cutover):** Deploy alongside Terminus on Coolify, verify parity & battery metrics, cut over `trmnl-01`, retire Terminus.
+- [ ] **Phase 4 (Shadow Deploy & Cutover):** Deploy alongside an existing TRMNL server, verify parity & battery metrics, cut over primary device, retire legacy server.
 - [ ] **Phase 5 (Open Source):** Scrub review, polish README screenshots/examples, flip GitHub repo to public.
