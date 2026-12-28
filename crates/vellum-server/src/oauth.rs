@@ -1,0 +1,557 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use askama::Template;
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use serde::Deserialize;
+use serde_json::json;
+use subtle::ConstantTimeEq;
+use vellum_core::types::McpScope;
+
+use crate::oidc::{pkce_s256_challenge, resolve_admin_session};
+use crate::state::AppState;
+
+const AUTH_CODE_TTL_MINS: i64 = 5;
+const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
+const REFRESH_TOKEN_TTL_DAYS: i64 = 30;
+
+pub fn oauth_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(handle_protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(handle_protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(handle_auth_server_metadata),
+        )
+        .route("/oauth/register", post(handle_register_client))
+        .route(
+            "/oauth/authorize",
+            get(handle_authorize_get).post(handle_authorize_post),
+        )
+        .route("/oauth/token", post(handle_token))
+}
+
+fn all_scope_strings() -> Vec<&'static str> {
+    McpScope::ALL.iter().map(|s| s.as_str()).collect()
+}
+
+/// RFC 9728 Protected Resource Metadata for `POST /mcp`.
+async fn handle_protected_resource_metadata(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let base = &state.config.public_base_url;
+    Json(json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [base],
+        "scopes_supported": all_scope_strings(),
+        "bearer_methods_supported": ["header"],
+    }))
+}
+
+/// RFC 8414 OAuth 2.1 Authorization Server Metadata.
+async fn handle_auth_server_metadata(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let base = &state.config.public_base_url;
+    Json(json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "registration_endpoint": format!("{base}/oauth/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": all_scope_strings(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterClientRequest {
+    #[serde(default)]
+    client_name: Option<String>,
+    redirect_uris: Vec<String>,
+}
+
+/// RFC 7591 Dynamic Client Registration (public PKCE `S256` MCP clients).
+async fn handle_register_client(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterClientRequest>,
+) -> Response {
+    let name = req
+        .client_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MCP Client");
+    let now = Utc::now();
+    match state
+        .store
+        .register_oauth_client(name, &req.redirect_uris, now)
+    {
+        Ok(client) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "client_id": client.client_id,
+                "client_name": client.client_name,
+                "redirect_uris": client.redirect_uris,
+                "grant_types": client.grant_types,
+                "response_types": ["code"],
+                "token_endpoint_auth_method": client.token_endpoint_auth_method,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_client_metadata",
+                "error_description": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthorizeQuery {
+    response_type: Option<String>,
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+struct ConsentScopeView {
+    code: &'static str,
+    label: &'static str,
+    destructive: bool,
+    checked: bool,
+}
+
+#[derive(Template)]
+#[template(path = "oauth_consent.html")]
+struct OAuthConsentTemplate {
+    page_title: String,
+    active_nav: &'static str,
+    auth_bypassed: bool,
+    user_name: String,
+    flash_ok: Option<String>,
+    flash_err: Option<String>,
+    client_id: String,
+    client_name: String,
+    redirect_uri: String,
+    code_challenge: String,
+    state: String,
+    scopes: Vec<ConsentScopeView>,
+}
+
+async fn handle_authorize_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    Query(q): Query<AuthorizeQuery>,
+) -> Response {
+    // 1. Validate client & PKCE S256 parameters before rendering consent.
+    let (client, redirect_uri, code_challenge) = match validate_authorize_params(
+        &state,
+        q.response_type.as_deref(),
+        q.client_id.as_deref(),
+        q.redirect_uri.as_deref(),
+        q.code_challenge.as_deref(),
+        q.code_challenge_method.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    // 2. Require authenticated Vellum admin session (redirects through Pocket ID OIDC if needed!).
+    let Some(admin) = resolve_admin_session(&state, &headers) else {
+        let next_path = match raw_query {
+            Some(qs) if !qs.is_empty() => format!("/oauth/authorize?{qs}"),
+            _ => "/oauth/authorize".to_owned(),
+        };
+        let login_url = format!("/auth/login?next={}", url_encode_component(&next_path));
+        return Redirect::to(&login_url).into_response();
+    };
+
+    // 3. Parse requested scopes (default to mcp:read + mcp:write if client sent none).
+    let requested: Vec<McpScope> = q
+        .scope
+        .as_deref()
+        .map(|raw| {
+            raw.split_whitespace()
+                .filter_map(McpScope::parse)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![McpScope::Read, McpScope::Write]);
+
+    let scopes = McpScope::ALL
+        .iter()
+        .map(|s| ConsentScopeView {
+            code: s.as_str(),
+            label: s.label(),
+            destructive: s.is_destructive(),
+            checked: requested.contains(s),
+        })
+        .collect();
+
+    let tmpl = OAuthConsentTemplate {
+        page_title: format!("Authorize {}", client.client_name),
+        active_nav: "tokens",
+        auth_bypassed: admin.auth_bypassed,
+        user_name: admin.display_name,
+        flash_ok: None,
+        flash_err: None,
+        client_id: client.client_id,
+        client_name: client.client_name,
+        redirect_uri,
+        code_challenge,
+        state: q.state.unwrap_or_default(),
+        scopes,
+    };
+
+    match tmpl.render() {
+        Ok(html) => Html(html).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed rendering oauth_consent.html");
+            (StatusCode::INTERNAL_SERVER_ERROR, "template render failed").into_response()
+        }
+    }
+}
+
+async fn handle_authorize_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(fields): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(admin) = resolve_admin_session(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    };
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && sfs.eq_ignore_ascii_case("cross-site")
+    {
+        return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+    }
+
+    let (client, redirect_uri, code_challenge) = match validate_authorize_params(
+        &state,
+        Some("code"),
+        fields.get("client_id").map(String::as_str),
+        fields.get("redirect_uri").map(String::as_str),
+        fields.get("code_challenge").map(String::as_str),
+        fields.get("code_challenge_method").map(String::as_str),
+    ) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    let client_state = fields.get("state").cloned().unwrap_or_default();
+    let decision = fields.get("decision").map(String::as_str).unwrap_or("deny");
+
+    if decision != "approve" {
+        return redirect_with_params(
+            &redirect_uri,
+            &[("error", "access_denied"), ("state", &client_state)],
+        );
+    }
+
+    // Collect the exact scopes checked by the user on the consent form.
+    let granted_scopes: Vec<String> = McpScope::ALL
+        .iter()
+        .filter(|s| fields.contains_key(&format!("scope_{}", s.as_str())))
+        .map(|s| s.as_str().to_owned())
+        .collect();
+
+    if granted_scopes.is_empty() {
+        return redirect_with_params(
+            &redirect_uri,
+            &[
+                ("error", "invalid_scope"),
+                ("error_description", "no permissions selected"),
+                ("state", &client_state),
+            ],
+        );
+    }
+
+    let now = Utc::now();
+    let expires_at = now + Duration::minutes(AUTH_CODE_TTL_MINS);
+    let code = match state.store.insert_oauth_auth_code(
+        &client.client_id,
+        &admin.subject,
+        &redirect_uri,
+        &code_challenge,
+        &granted_scopes,
+        expires_at,
+        now,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(error = %err, "failed storing OAuth authorization code");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "oauth error").into_response();
+        }
+    };
+
+    redirect_with_params(&redirect_uri, &[("code", &code), ("state", &client_state)])
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenRequest {
+    grant_type: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+async fn handle_token(
+    State(state): State<Arc<AppState>>,
+    Form(req): Form<TokenRequest>,
+) -> Response {
+    let now = Utc::now();
+    let access_exp = now + Duration::seconds(ACCESS_TOKEN_TTL_SECS);
+    let refresh_exp = now + Duration::days(REFRESH_TOKEN_TTL_DAYS);
+
+    match req.grant_type.as_str() {
+        "authorization_code" => {
+            let (Some(code), Some(client_id), Some(redirect_uri), Some(code_verifier)) = (
+                req.code.as_deref(),
+                req.client_id.as_deref(),
+                req.redirect_uri.as_deref(),
+                req.code_verifier.as_deref(),
+            ) else {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "missing code, client_id, redirect_uri, or code_verifier",
+                );
+            };
+
+            // Atomic single-use auth code consumption (`BEGIN IMMEDIATE`).
+            let auth_code = match state.store.consume_oauth_auth_code(code, now) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "authorization code is invalid, expired, or already used",
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed consuming oauth auth code");
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "internal error",
+                    );
+                }
+            };
+
+            if auth_code.client_id != client_id || auth_code.redirect_uri != redirect_uri {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "client_id or redirect_uri mismatch",
+                );
+            }
+
+            // Constant-time PKCE S256 verification.
+            let computed = pkce_s256_challenge(code_verifier);
+            if computed.len() != auth_code.code_challenge.len()
+                || !bool::from(
+                    computed
+                        .as_bytes()
+                        .ct_eq(auth_code.code_challenge.as_bytes()),
+                )
+            {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "PKCE code_verifier verification failed",
+                );
+            }
+
+            let client_name = state
+                .store
+                .get_oauth_client(client_id)
+                .ok()
+                .flatten()
+                .map(|c| c.client_name)
+                .unwrap_or_else(|| "MCP Client".to_owned());
+
+            match state.store.create_oauth_token(
+                client_id,
+                &client_name,
+                &auth_code.subject,
+                &auth_code.scopes,
+                access_exp,
+                refresh_exp,
+                now,
+            ) {
+                Ok(created) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "access_token": created.access_token,
+                        "token_type": "Bearer",
+                        "expires_in": ACCESS_TOKEN_TTL_SECS,
+                        "refresh_token": created.refresh_token,
+                        "scope": created.record.scopes.join(" "),
+                    })),
+                )
+                    .into_response(),
+                Err(err) => {
+                    tracing::error!(error = %err, "failed creating oauth token");
+                    oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "token issuance failed",
+                    )
+                }
+            }
+        }
+        "refresh_token" => {
+            let (Some(refresh), Some(client_id)) =
+                (req.refresh_token.as_deref(), req.client_id.as_deref())
+            else {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "missing refresh_token or client_id",
+                );
+            };
+
+            match state.store.rotate_oauth_refresh_token(
+                refresh,
+                client_id,
+                access_exp,
+                refresh_exp,
+                now,
+            ) {
+                Ok(Some(created)) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "access_token": created.access_token,
+                        "token_type": "Bearer",
+                        "expires_in": ACCESS_TOKEN_TTL_SECS,
+                        "refresh_token": created.refresh_token,
+                        "scope": created.record.scopes.join(" "),
+                    })),
+                )
+                    .into_response(),
+                Ok(None) => oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "refresh token is invalid, expired, or revoked",
+                ),
+                Err(err) => {
+                    tracing::error!(error = %err, "failed rotating refresh token");
+                    oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "refresh failed",
+                    )
+                }
+            }
+        }
+        _ => oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "expected authorization_code or refresh_token",
+        ),
+    }
+}
+
+fn validate_authorize_params(
+    state: &AppState,
+    response_type: Option<&str>,
+    client_id: Option<&str>,
+    redirect_uri: Option<&str>,
+    code_challenge: Option<&str>,
+    code_challenge_method: Option<&str>,
+) -> Result<(vellum_store::OAuthClient, String, String), &'static str> {
+    if response_type != Some("code") {
+        return Err("unsupported response_type; expected 'code'");
+    }
+    let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) else {
+        return Err("missing client_id");
+    };
+    let Some(ruri) = redirect_uri.filter(|s| !s.trim().is_empty()) else {
+        return Err("missing redirect_uri");
+    };
+    let Some(challenge) = code_challenge.filter(|s| s.len() >= 43 && s.len() <= 128) else {
+        return Err("missing or invalid PKCE code_challenge");
+    };
+    if code_challenge_method != Some("S256") {
+        return Err("PKCE code_challenge_method=S256 is required");
+    }
+
+    let client = state
+        .store
+        .get_oauth_client(cid)
+        .ok()
+        .flatten()
+        .ok_or("unknown OAuth client_id")?;
+
+    if !client.redirect_uris.iter().any(|u| u == ruri) {
+        return Err("redirect_uri is not registered for this client_id");
+    }
+
+    Ok((client, ruri.to_owned(), challenge.to_owned()))
+}
+
+fn redirect_with_params(base_uri: &str, params: &[(&str, &str)]) -> Response {
+    let Ok(mut url) = reqwest::Url::parse(base_uri) else {
+        return (StatusCode::BAD_REQUEST, "invalid redirect_uri").into_response();
+    };
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in params {
+            if !v.is_empty() {
+                pairs.append_pair(k, v);
+            }
+        }
+    }
+    Redirect::to(url.as_str()).into_response()
+}
+
+fn oauth_error(status: StatusCode, code: &str, description: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": code,
+            "error_description": description,
+        })),
+    )
+        .into_response()
+}
+
+fn url_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}

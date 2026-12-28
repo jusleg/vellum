@@ -85,9 +85,11 @@ for _ in $(seq 1 20); do
   sleep 0.5
 done
 
-echo "4/4 Recording Playwright Chromium WebAuthn Passkey + Admin UI MP4 walkthrough ..."
+echo "4/4 Recording Playwright Chromium WebAuthn Passkey walkthrough (${WALKTHROUGH_SCRIPT:-walkthrough.mjs}) ..."
 HOST_UID=$(id -u)
 HOST_GID=$(id -g)
+SCRIPT_NAME="${WALKTHROUGH_SCRIPT:-walkthrough.mjs}"
+OUT_SUBDIR="${OUT_SUBDIR:-walkthrough}"
 docker run --rm --network host \
   -v "$ROOT_DIR:/work" \
   -w /work/tools/walkthrough \
@@ -95,9 +97,9 @@ docker run --rm --network host \
   -e VELLUM_URL=http://localhost:2300 \
   -e POCKET_ID_URL=http://localhost:1411 \
   -e POCKET_ID_SETUP_URL="$ENROLL_URL" \
-  -e OUT_DIR=/work/.artifacts/walkthrough \
+  -e OUT_DIR="/work/.artifacts/${OUT_SUBDIR}" \
   mcr.microsoft.com/playwright:v1.52.0-noble \
-  bash -lc "rm -rf /work/.artifacts/walkthrough && mkdir -p /work/.artifacts/walkthrough && (test -d node_modules/playwright || npm install --no-audit --no-fund --silent) && (command -v ffmpeg >/dev/null || (apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null)) && node walkthrough.mjs; EXIT=\$?; chown -R ${HOST_UID}:${HOST_GID} /work/.artifacts/walkthrough; exit \$EXIT"
+  bash -lc "rm -rf /work/.artifacts/${OUT_SUBDIR} && mkdir -p /work/.artifacts/${OUT_SUBDIR} && (test -d node_modules/playwright || npm install --no-audit --no-fund --silent) && (command -v ffmpeg >/dev/null || (apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null)) && node ${SCRIPT_NAME}; EXIT=\$?; chown -R ${HOST_UID}:${HOST_GID} /work/.artifacts/${OUT_SUBDIR}; exit \$EXIT"
 
 echo "Done! Walkthrough artifacts:"
-ls -lh "$ROOT_DIR/.artifacts/walkthrough/"
+ls -lh "$ROOT_DIR/.artifacts/${OUT_SUBDIR}/"
