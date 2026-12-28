@@ -18,6 +18,7 @@
 <section class="panel">
   <h2>Create Scoped Token</h2>
   <form method="post" action="/ui/tokens" class="form-grid" data-testid="form-create-token">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
     <label>Token Name
       <input type="text" name="name" placeholder="home-agent-mcp" required data-testid="input-token-name">
     </label>
@@ -69,6 +70,7 @@
               <span class="pill">revoked</span>
             {% else %}
               <form method="post" action="/ui/tokens/{{ t.id }}/revoke" style="margin:0">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
                 <button type="submit" class="danger" data-testid="btn-revoke-{{ t.name }}">Revoke</button>
               </form>
             {% endif %}
@@ -116,6 +118,7 @@
               <span class="pill" data-testid="oauth-revoked-{{ t.client_name }}">revoked</span>
             {% else %}
               <form method="post" action="/ui/oauth-tokens/{{ t.id }}/revoke" style="margin:0">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
                 <button type="submit" class="danger" data-testid="btn-revoke-oauth-{{ t.client_name }}">Revoke</button>
               </form>
             {% endif %}

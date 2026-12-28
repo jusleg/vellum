@@ -13,11 +13,8 @@
     </div>
 
     <form method="post" action="/oauth/authorize" data-testid="form-oauth-consent">
-      <input type="hidden" name="client_id" value="{{ client_id }}">
-      <input type="hidden" name="redirect_uri" value="{{ redirect_uri }}">
-      <input type="hidden" name="code_challenge" value="{{ code_challenge }}">
-      <input type="hidden" name="code_challenge_method" value="S256">
-      <input type="hidden" name="state" value="{{ state }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <input type="hidden" name="consent_id" value="{{ consent_id }}">
 
       <div style="border-top:1.5px solid var(--border);margin:14px 0;">
         {% for s in scopes %}

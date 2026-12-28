@@ -8,7 +8,7 @@ use vellum_core::types::{
     AlertPin, AlertSeverity, BitDepth, DitherMode, RenderTarget, RevisionAuthor, Screen, ScreenKind,
 };
 use vellum_render::{RenderedPng, Renderer};
-use vellum_store::{Store, UpsertScreenInput};
+use vellum_store::{Store, UpsertScreenInput, generate_secret_token};
 
 use crate::cache::PngCache;
 use crate::config::ServerConfig;
@@ -23,6 +23,8 @@ pub struct AppState {
     pub cache: PngCache,
     pub metrics: Arc<Metrics>,
     pub oidc: OidcRuntime,
+    /// Per-process CSRF secret used only when `VELLUM_AUTH_MODE=none`.
+    pub dev_csrf_token: String,
 }
 
 impl AppState {
@@ -40,6 +42,7 @@ impl AppState {
             cache,
             metrics,
             oidc: OidcRuntime::new(),
+            dev_csrf_token: generate_secret_token("vlm_csrf_"),
         }
     }
 

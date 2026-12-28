@@ -247,9 +247,32 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE screen_revisions ADD COLUMN bit_depth INTEGER;
     "#,
     },
+    Migration {
+        version: 4,
+        name: "0004_security_hardening",
+        sql: r#"
+        ALTER TABLE oauth_tokens ADD COLUMN family_id TEXT;
+        ALTER TABLE oauth_tokens ADD COLUMN rotated_at TEXT;
+        CREATE INDEX idx_oauth_tokens_family ON oauth_tokens (family_id);
+
+        CREATE TABLE oauth_pending_consent (
+            consent_id_hash TEXT PRIMARY KEY,
+            session_key TEXT NOT NULL,
+            client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+            redirect_uri TEXT NOT NULL,
+            code_challenge TEXT NOT NULL,
+            state TEXT NOT NULL,
+            requested_scopes_json TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_oauth_pending_consent_expires
+            ON oauth_pending_consent (expires_at);
+    "#,
+    },
 ];
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(

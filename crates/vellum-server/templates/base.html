@@ -30,6 +30,7 @@
       <span data-testid="admin-user">{{ user_name }}</span>
       {% if !auth_bypassed %}
       <form method="post" action="/auth/logout" style="margin:0">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <button type="submit" data-testid="btn-logout">Sign out</button>
       </form>
       {% endif %}

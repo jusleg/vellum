@@ -88,6 +88,16 @@ fn parse_query_params(location: &str) -> HashMap<String, String> {
         .collect()
 }
 
+fn extract_hidden_input(html: &str, name: &str) -> String {
+    let needle = format!(r#"name="{name}" value=""#);
+    let start = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing hidden input '{name}' in HTML"))
+        + needle.len();
+    let end = html[start..].find('"').unwrap();
+    html[start..start + end].to_owned()
+}
+
 #[tokio::test]
 async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
     let srv = spawn_oauth_server().await;
@@ -142,17 +152,28 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
     );
     assert_eq!(as_meta["code_challenge_methods_supported"][0], "S256");
 
-    // 3. DCR rejects unsafe external HTTP redirect URI
-    let bad_reg = client
-        .post(format!("{}/oauth/register", srv.base_url))
-        .json(&json!({
-            "client_name": "Evil",
-            "redirect_uris": ["http://evil.example.com/cb"]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_reg.status(), StatusCode::BAD_REQUEST);
+    // 3. DCR rejects unsafe external HTTP, userinfo-smuggled loopback, and fragment redirect URIs
+    for bad_uri in [
+        "http://evil.example.com/cb",
+        "http://localhost:80@evil.example.com/cb",
+        "http://127.0.0.1:80@evil.example.com/cb",
+        "https://client.example.com/cb#frag",
+    ] {
+        let bad_reg = client
+            .post(format!("{}/oauth/register", srv.base_url))
+            .json(&json!({
+                "client_name": "Evil",
+                "redirect_uris": [bad_uri]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_reg.status(),
+            StatusCode::BAD_REQUEST,
+            "expected bad redirect_uri rejected: {bad_uri}"
+        );
+    }
 
     // Register a legitimate loopback MCP client
     let callback = "http://127.0.0.1:43210/callback";
@@ -183,30 +204,71 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
         .unwrap();
     assert_eq!(bad_cb.status(), StatusCode::BAD_REQUEST);
 
-    // Valid GET /oauth/authorize renders the granular consent UI
+    // Valid GET /oauth/authorize renders the granular consent UI with anti-clickjacking headers,
+    // server-side consent_id, CSRF token, and destructive `mcp:delete` unchecked by default.
     let consent_page = client
         .get(format!(
-            "{}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={callback}&code_challenge={challenge}&code_challenge_method=S256&scope=mcp:read%20mcp:delete&state=xyz",
+            "{}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={callback}&code_challenge={challenge}&code_challenge_method=S256&scope=mcp:read%20mcp:alerts%20mcp:delete&state=deny-state",
             srv.base_url
         ))
         .send()
         .await
         .unwrap();
     assert_eq!(consent_page.status(), StatusCode::OK);
+    assert_eq!(consent_page.headers()["x-frame-options"], "DENY");
+    assert!(
+        consent_page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
     let consent_html = consent_page.text().await.unwrap();
     assert!(consent_html.contains("Authorize Claude Desktop"));
     assert!(consent_html.contains("mcp:read"));
     assert!(consent_html.contains("mcp:delete"));
+    // Destructive mcp:delete MUST NOT be pre-checked even when requested!
+    let del_idx = consent_html.find("scope_mcp:delete").unwrap();
+    let del_tag_end = consent_html[del_idx..].find('>').unwrap();
+    assert!(
+        !consent_html[del_idx..del_idx + del_tag_end].contains("checked"),
+        "mcp:delete must be unchecked by default"
+    );
+
+    let csrf_tok = extract_hidden_input(&consent_html, "_csrf");
+    let consent_id_deny = extract_hidden_input(&consent_html, "consent_id");
+
+    // Forged POST without CSRF / consent_id MUST be rejected with 403.
+    let forged = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .form(&[
+            ("consent_id", consent_id_deny.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+
+    // Sibling-subdomain `Sec-Fetch-Site: same-site` MUST be rejected with 403.
+    let same_site = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .header("sec-fetch-site", "same-site")
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("consent_id", consent_id_deny.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_site.status(), StatusCode::FORBIDDEN);
 
     // 5. Denying consent redirects with error=access_denied
     let denied = client
         .post(format!("{}/oauth/authorize", srv.base_url))
         .form(&[
-            ("client_id", client_id.as_str()),
-            ("redirect_uri", callback),
-            ("code_challenge", challenge.as_str()),
-            ("code_challenge_method", "S256"),
-            ("state", "deny-state"),
+            ("_csrf", csrf_tok.as_str()),
+            ("consent_id", consent_id_deny.as_str()),
             ("decision", "deny"),
         ])
         .send()
@@ -220,17 +282,29 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
     );
 
     // 6. Approving ONLY mcp:read + mcp:alerts (excluding mcp:write & mcp:delete!)
+    //    Also verify unrequested scopes (mcp:write) cannot be escalated on POST.
+    let consent_page_ok = client
+        .get(format!(
+            "{}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={callback}&code_challenge={challenge}&code_challenge_method=S256&scope=mcp:read%20mcp:alerts%20mcp:delete&state=ok-state",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let consent_id_ok = extract_hidden_input(&consent_page_ok, "consent_id");
+
     let approved = client
         .post(format!("{}/oauth/authorize", srv.base_url))
         .form(&[
-            ("client_id", client_id.as_str()),
-            ("redirect_uri", callback),
-            ("code_challenge", challenge.as_str()),
-            ("code_challenge_method", "S256"),
-            ("state", "ok-state"),
+            ("_csrf", csrf_tok.as_str()),
+            ("consent_id", consent_id_ok.as_str()),
             ("decision", "approve"),
             ("scope_mcp:read", "1"),
             ("scope_mcp:alerts", "1"),
+            ("scope_mcp:write", "1"), // NOT requested -> must be ignored!
         ])
         .send()
         .await
@@ -248,22 +322,35 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
             ("code", code.as_str()),
             ("redirect_uri", callback),
             ("client_id", client_id.as_str()),
-            ("code_verifier", "wrong-verifier"),
+            (
+                "code_verifier",
+                "wrong-verifier-with-valid-length-0123456789abcdef",
+            ),
         ])
         .send()
         .await
         .unwrap();
     assert_eq!(bad_pkce.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(bad_pkce.headers()["cache-control"], "no-store");
 
-    // Mint a fresh code and exchange with the real PKCE verifier
+    // Mint a fresh consent & code and exchange with the real PKCE verifier
+    let consent_page_ok2 = client
+        .get(format!(
+            "{}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={callback}&code_challenge={challenge}&code_challenge_method=S256&scope=mcp:read%20mcp:alerts%20mcp:delete&state=ok-state-2",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let consent_id_ok2 = extract_hidden_input(&consent_page_ok2, "consent_id");
     let approved2 = client
         .post(format!("{}/oauth/authorize", srv.base_url))
         .form(&[
-            ("client_id", client_id.as_str()),
-            ("redirect_uri", callback),
-            ("code_challenge", challenge.as_str()),
-            ("code_challenge_method", "S256"),
-            ("state", "ok-state-2"),
+            ("_csrf", csrf_tok.as_str()),
+            ("consent_id", consent_id_ok2.as_str()),
             ("decision", "approve"),
             ("scope_mcp:read", "1"),
             ("scope_mcp:alerts", "1"),
@@ -287,6 +374,8 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
         .await
         .unwrap();
     assert_eq!(tok_resp.status(), StatusCode::OK);
+    assert_eq!(tok_resp.headers()["cache-control"], "no-store");
+    assert_eq!(tok_resp.headers()["pragma"], "no-cache");
     let tok: Value = tok_resp.json().await.unwrap();
     let access_token = tok["access_token"].as_str().unwrap().to_owned();
     let refresh_token = tok["refresh_token"].as_str().unwrap().to_owned();
@@ -392,7 +481,71 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
         .unwrap();
     assert_eq!(new_call.status(), StatusCode::OK);
 
-    // 9. Revoking the OAuth connection in /ui/tokens immediately invalidates the token
+    // 8b. OAuth 2.1 §4.3.1 Refresh token reuse detection: replaying the OLD rotated
+    //     refresh_token MUST immediately revoke the entire token family (killing new_access)!
+    let reuse_resp = client
+        .post(format!("{}/oauth/token", srv.base_url))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse_resp.status(), StatusCode::BAD_REQUEST);
+
+    let after_reuse = client
+        .post(format!("{}/mcp", srv.base_url))
+        .bearer_auth(&new_access)
+        .json(&json!({ "jsonrpc": "2.0", "id": 55, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_reuse.status(), StatusCode::UNAUTHORIZED);
+
+    // 9. Mint another token and confirm revoking in /ui/tokens (with _csrf) invalidates it
+    let consent_page_3 = client
+        .get(format!(
+            "{}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={callback}&code_challenge={challenge}&code_challenge_method=S256&scope=mcp:read&state=ok-3",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let cid_3 = extract_hidden_input(&consent_page_3, "consent_id");
+    let app_3 = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("consent_id", cid_3.as_str()),
+            ("decision", "approve"),
+            ("scope_mcp:read", "1"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let code_3 = parse_query_params(app_3.headers()["location"].to_str().unwrap())["code"].clone();
+    let tok_3: Value = client
+        .post(format!("{}/oauth/token", srv.base_url))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code_3.as_str()),
+            ("redirect_uri", callback),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let access_3 = tok_3["access_token"].as_str().unwrap().to_owned();
+
     let active_tok = srv
         .state
         .store
@@ -406,6 +559,7 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
             "{}/ui/oauth-tokens/{}/revoke",
             srv.base_url, active_tok.id
         ))
+        .form(&[("_csrf", csrf_tok.as_str())])
         .send()
         .await
         .unwrap();
@@ -413,7 +567,7 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
 
     let after_revoke = client
         .post(format!("{}/mcp", srv.base_url))
-        .bearer_auth(&new_access)
+        .bearer_auth(&access_3)
         .json(&json!({ "jsonrpc": "2.0", "id": 6, "method": "ping" }))
         .send()
         .await

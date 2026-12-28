@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Form, Query, State};
+use axum::http::header::{CACHE_CONTROL, PRAGMA};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -13,9 +14,10 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use vellum_core::types::McpScope;
 
-use crate::oidc::{pkce_s256_challenge, resolve_admin_session};
+use crate::oidc::{pkce_s256_challenge, resolve_admin_session, verify_csrf_request};
 use crate::state::AppState;
 
+const CONSENT_TTL_MINS: i64 = 10;
 const AUTH_CODE_TTL_MINS: i64 = 5;
 const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_DAYS: i64 = 30;
@@ -148,13 +150,12 @@ struct OAuthConsentTemplate {
     active_nav: &'static str,
     auth_bypassed: bool,
     user_name: String,
+    csrf_token: String,
     flash_ok: Option<String>,
     flash_err: Option<String>,
-    client_id: String,
+    consent_id: String,
     client_name: String,
     redirect_uri: String,
-    code_challenge: String,
-    state: String,
     scopes: Vec<ConsentScopeView>,
 }
 
@@ -177,7 +178,7 @@ async fn handle_authorize_get(
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
 
-    // 2. Require authenticated Vellum admin session (redirects through Pocket ID OIDC if needed!).
+    // 2. Require authenticated Vellum admin session (redirects through OIDC if needed).
     let Some(admin) = resolve_admin_session(&state, &headers) else {
         let next_path = match raw_query {
             Some(qs) if !qs.is_empty() => format!("/oauth/authorize?{qs}"),
@@ -187,25 +188,64 @@ async fn handle_authorize_get(
         return Redirect::to(&login_url).into_response();
     };
 
-    // 3. Parse requested scopes (default to mcp:read + mcp:write if client sent none).
-    let requested: Vec<McpScope> = q
+    // 3. Parse requested scopes. When a client explicitly specifies scopes, bound grantable
+    //    scopes to that exact set; when omitted, allow selecting from all scopes with
+    //    `mcp:read` + `mcp:write` pre-checked. Destructive `mcp:delete` is ALWAYS unchecked
+    //    initially so users must explicitly opt in.
+    let explicit_requested: Vec<McpScope> = q
         .scope
         .as_deref()
         .map(|raw| {
-            raw.split_whitespace()
-                .filter_map(McpScope::parse)
-                .collect::<Vec<_>>()
+            let mut out = Vec::new();
+            for s in raw.split_whitespace().filter_map(McpScope::parse) {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            out
         })
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| vec![McpScope::Read, McpScope::Write]);
+        .unwrap_or_default();
 
-    let scopes = McpScope::ALL
+    let (grantable_scopes, prechecked_scopes): (Vec<McpScope>, Vec<McpScope>) =
+        if explicit_requested.is_empty() {
+            (
+                McpScope::ALL.to_vec(),
+                vec![McpScope::Read, McpScope::Write],
+            )
+        } else {
+            (explicit_requested.clone(), explicit_requested)
+        };
+
+    let grantable_strings: Vec<String> = grantable_scopes
+        .iter()
+        .map(|s| s.as_str().to_owned())
+        .collect();
+    let client_state = q.state.unwrap_or_default();
+    let now = Utc::now();
+    let consent_id = match state.store.insert_oauth_pending_consent(
+        &admin.session_key,
+        &client.client_id,
+        &redirect_uri,
+        &code_challenge,
+        &client_state,
+        &grantable_strings,
+        now + Duration::minutes(CONSENT_TTL_MINS),
+        now,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            tracing::error!(error = %err, "failed storing pending OAuth consent transaction");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "oauth consent error").into_response();
+        }
+    };
+
+    let scopes = grantable_scopes
         .iter()
         .map(|s| ConsentScopeView {
             code: s.as_str(),
             label: s.label(),
             destructive: s.is_destructive(),
-            checked: requested.contains(s),
+            checked: prechecked_scopes.contains(s) && !s.is_destructive(),
         })
         .collect();
 
@@ -214,18 +254,22 @@ async fn handle_authorize_get(
         active_nav: "tokens",
         auth_bypassed: admin.auth_bypassed,
         user_name: admin.display_name,
+        csrf_token: admin.csrf_token,
         flash_ok: None,
         flash_err: None,
-        client_id: client.client_id,
+        consent_id,
         client_name: client.client_name,
         redirect_uri,
-        code_challenge,
-        state: q.state.unwrap_or_default(),
         scopes,
     };
 
     match tmpl.render() {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => (
+            StatusCode::OK,
+            [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")],
+            Html(html),
+        )
+            .into_response(),
         Err(err) => {
             tracing::error!(error = %err, "failed rendering oauth_consent.html");
             (StatusCode::INTERNAL_SERVER_ERROR, "template render failed").into_response()
@@ -241,59 +285,83 @@ async fn handle_authorize_post(
     let Some(admin) = resolve_admin_session(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     };
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
-        && sfs.eq_ignore_ascii_case("cross-site")
-    {
-        return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+    if let Err(resp) = verify_csrf_request(
+        &state,
+        &headers,
+        &admin,
+        fields.get("_csrf").map(String::as_str),
+    ) {
+        return resp;
     }
 
-    let (client, redirect_uri, code_challenge) = match validate_authorize_params(
-        &state,
-        Some("code"),
-        fields.get("client_id").map(String::as_str),
-        fields.get("redirect_uri").map(String::as_str),
-        fields.get("code_challenge").map(String::as_str),
-        fields.get("code_challenge_method").map(String::as_str),
-    ) {
-        Ok(v) => v,
-        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    let Some(consent_id) = fields
+        .get("consent_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (StatusCode::BAD_REQUEST, "missing consent_id").into_response();
     };
 
-    let client_state = fields.get("state").cloned().unwrap_or_default();
-    let decision = fields.get("decision").map(String::as_str).unwrap_or("deny");
+    // Atomically consume server-side consent transaction bound to this admin session.
+    let now = Utc::now();
+    let consent =
+        match state
+            .store
+            .consume_oauth_pending_consent(consent_id, &admin.session_key, now)
+        {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "invalid, expired, or already-used authorization request",
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed consuming pending OAuth consent");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "oauth consent error").into_response();
+            }
+        };
 
+    let decision = fields.get("decision").map(String::as_str).unwrap_or("deny");
     if decision != "approve" {
         return redirect_with_params(
-            &redirect_uri,
-            &[("error", "access_denied"), ("state", &client_state)],
+            &consent.redirect_uri,
+            &[("error", "access_denied"), ("state", &consent.state)],
         );
     }
 
-    // Collect the exact scopes checked by the user on the consent form.
+    // Collect ONLY scopes both checked by the user AND permitted by the server-side request.
     let granted_scopes: Vec<String> = McpScope::ALL
         .iter()
-        .filter(|s| fields.contains_key(&format!("scope_{}", s.as_str())))
+        .filter(|s| {
+            let code = s.as_str();
+            fields.contains_key(&format!("scope_{code}"))
+                && consent
+                    .requested_scopes
+                    .iter()
+                    .any(|allowed| allowed == code)
+        })
         .map(|s| s.as_str().to_owned())
         .collect();
 
     if granted_scopes.is_empty() {
         return redirect_with_params(
-            &redirect_uri,
+            &consent.redirect_uri,
             &[
                 ("error", "invalid_scope"),
                 ("error_description", "no permissions selected"),
-                ("state", &client_state),
+                ("state", &consent.state),
             ],
         );
     }
 
-    let now = Utc::now();
     let expires_at = now + Duration::minutes(AUTH_CODE_TTL_MINS);
     let code = match state.store.insert_oauth_auth_code(
-        &client.client_id,
+        &consent.client_id,
         &admin.subject,
-        &redirect_uri,
-        &code_challenge,
+        &consent.redirect_uri,
+        &consent.code_challenge,
         &granted_scopes,
         expires_at,
         now,
@@ -305,7 +373,10 @@ async fn handle_authorize_post(
         }
     };
 
-    redirect_with_params(&redirect_uri, &[("code", &code), ("state", &client_state)])
+    redirect_with_params(
+        &consent.redirect_uri,
+        &[("code", &code), ("state", &consent.state)],
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -345,6 +416,14 @@ async fn handle_token(
                     "missing code, client_id, redirect_uri, or code_verifier",
                 );
             };
+
+            if !is_valid_pkce_verifier(code_verifier) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "invalid PKCE code_verifier format (expected 43..=128 RFC 7636 chars)",
+                );
+            }
 
             // Atomic single-use auth code consumption (`BEGIN IMMEDIATE`).
             let auth_code = match state.store.consume_oauth_auth_code(code, now) {
@@ -407,17 +486,16 @@ async fn handle_token(
                 refresh_exp,
                 now,
             ) {
-                Ok(created) => (
+                Ok(created) => no_store_json(
                     StatusCode::OK,
-                    Json(json!({
+                    json!({
                         "access_token": created.access_token,
                         "token_type": "Bearer",
                         "expires_in": ACCESS_TOKEN_TTL_SECS,
                         "refresh_token": created.refresh_token,
                         "scope": created.record.scopes.join(" "),
-                    })),
-                )
-                    .into_response(),
+                    }),
+                ),
                 Err(err) => {
                     tracing::error!(error = %err, "failed creating oauth token");
                     oauth_error(
@@ -446,17 +524,16 @@ async fn handle_token(
                 refresh_exp,
                 now,
             ) {
-                Ok(Some(created)) => (
+                Ok(Some(created)) => no_store_json(
                     StatusCode::OK,
-                    Json(json!({
+                    json!({
                         "access_token": created.access_token,
                         "token_type": "Bearer",
                         "expires_in": ACCESS_TOKEN_TTL_SECS,
                         "refresh_token": created.refresh_token,
                         "scope": created.record.scopes.join(" "),
-                    })),
-                )
-                    .into_response(),
+                    }),
+                ),
                 Ok(None) => oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
@@ -480,6 +557,20 @@ async fn handle_token(
     }
 }
 
+fn is_valid_pkce_s256_challenge(challenge: &str) -> bool {
+    challenge.len() == 43
+        && challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_pkce_verifier(verifier: &str) -> bool {
+    (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
 fn validate_authorize_params(
     state: &AppState,
     response_type: Option<&str>,
@@ -497,8 +588,8 @@ fn validate_authorize_params(
     let Some(ruri) = redirect_uri.filter(|s| !s.trim().is_empty()) else {
         return Err("missing redirect_uri");
     };
-    let Some(challenge) = code_challenge.filter(|s| s.len() >= 43 && s.len() <= 128) else {
-        return Err("missing or invalid PKCE code_challenge");
+    let Some(challenge) = code_challenge.filter(|s| is_valid_pkce_s256_challenge(s)) else {
+        return Err("missing or invalid PKCE S256 code_challenge (expected 43 base64url chars)");
     };
     if code_challenge_method != Some("S256") {
         return Err("PKCE code_challenge_method=S256 is required");
@@ -533,15 +624,23 @@ fn redirect_with_params(base_uri: &str, params: &[(&str, &str)]) -> Response {
     Redirect::to(url.as_str()).into_response()
 }
 
-fn oauth_error(status: StatusCode, code: &str, description: &str) -> Response {
+fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {
     (
         status,
-        Json(json!({
-            "error": code,
-            "error_description": description,
-        })),
+        [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")],
+        Json(body),
     )
         .into_response()
+}
+
+fn oauth_error(status: StatusCode, code: &str, description: &str) -> Response {
+    no_store_json(
+        status,
+        json!({
+            "error": code,
+            "error_description": description,
+        }),
+    )
 }
 
 fn url_encode_component(raw: &str) -> String {

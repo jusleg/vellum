@@ -9,6 +9,7 @@
   <div class="actions" style="margin:0">
     <a class="btn" href="/">← All Screens</a>
     <form method="post" action="/ui/screens/{{ screen.slug }}/render" style="margin:0">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <button type="submit" class="primary" data-testid="btn-rerender">Re-render Preview</button>
     </form>
   </div>
@@ -49,6 +50,7 @@
             <span class="pill dark">current</span>
           {% else %}
             <form method="post" action="/ui/screens/{{ screen.slug }}/rollback/{{ rev.revision }}" style="margin:0">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
               <button type="submit" data-testid="btn-rollback-{{ rev.revision }}">Rollback to #{{ rev.revision }}</button>
             </form>
           {% endif %}

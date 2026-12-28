@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
-use vellum_core::types::RenderTarget;
+use vellum_core::types::{RenderTarget, ScreenKind};
 use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 
 use crate::config::WeatherConfig;
@@ -45,7 +45,7 @@ async fn poll_once(
     cfg: &WeatherConfig,
 ) -> anyhow::Result<()> {
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,surface_pressure,is_day&hourly=temperature_2m,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=5&timezone=auto",
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,surface_pressure,is_day&hourly=temperature_2m,precipitation_probability,uv_index&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=5&timezone=auto",
         cfg.latitude, cfg.longitude
     );
 
@@ -60,7 +60,12 @@ async fn poll_once(
     let data_json = serde_json::to_string(&payload)?;
     let now = Utc::now();
 
-    if state.store.get_screen_by_slug("weather")?.is_none() {
+    // Only update if the "weather" slug is still the built-in weather preset (avoid
+    // overwriting a user-repurposed screen that happens to reuse the "weather" slug).
+    let Some(screen) = state.store.get_screen_by_slug("weather")? else {
+        return Ok(());
+    };
+    if screen.kind != ScreenKind::Preset || screen.preset_name.as_deref() != Some("weather") {
         return Ok(());
     }
     let updated = state.store.apply_webhook_push("weather", &data_json, now)?;
@@ -114,6 +119,8 @@ struct OpenMeteoHourly {
     temperature_2m: Vec<Option<f32>>,
     #[serde(default)]
     precipitation_probability: Vec<Option<f32>>,
+    #[serde(default)]
+    uv_index: Vec<Option<f32>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,6 +223,24 @@ fn map_open_meteo_to_preset(resp: &OpenMeteoResponse, cfg: &WeatherConfig) -> se
         );
     }
 
+    let current_uv = resp.hourly.uv_index.get(start_idx).copied().flatten();
+
+    let mut current_obj = json!({
+        "time": resp.current.time,
+        "temperature_2m": resp.current.temperature_2m,
+        "apparent_temperature": resp.current.apparent_temperature,
+        "relative_humidity_2m": resp.current.relative_humidity_2m,
+        "weather_code": resp.current.weather_code,
+        "wind_speed_10m": resp.current.wind_speed_10m,
+        "surface_pressure": resp.current.surface_pressure,
+        "is_day": resp.current.is_day.unwrap_or(1),
+    });
+    if let Some(uv) = current_uv
+        && let Some(map) = current_obj.as_object_mut()
+    {
+        map.insert("uv_index".to_owned(), json!(uv));
+    }
+
     json!({
         "location": cfg.location_name,
         "timezone_abbreviation": resp.timezone_abbreviation.as_deref().unwrap_or("UTC"),
@@ -224,16 +249,7 @@ fn map_open_meteo_to_preset(resp: &OpenMeteoResponse, cfg: &WeatherConfig) -> se
             "temperature_2m": temp_unit,
             "wind_speed_10m": wind_unit,
         },
-        "current": {
-            "time": resp.current.time,
-            "temperature_2m": resp.current.temperature_2m,
-            "apparent_temperature": resp.current.apparent_temperature,
-            "relative_humidity_2m": resp.current.relative_humidity_2m,
-            "weather_code": resp.current.weather_code,
-            "wind_speed_10m": resp.current.wind_speed_10m,
-            "surface_pressure": resp.current.surface_pressure,
-            "is_day": resp.current.is_day.unwrap_or(1),
-        },
+        "current": current_obj,
         "hourly": {
             "time": hourly_times,
             "temperature_2m": hourly_temps,

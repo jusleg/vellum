@@ -516,7 +516,7 @@ fn build_weather(data: &Value, target: RenderTarget) -> ScreenDoc {
     let uv_str = str_field(cur, "uv_index")
         .map(str::to_owned)
         .or_else(|| num_field(cur, "uv_index").map(|v| format!("{v:.1}")))
-        .unwrap_or_else(|| "4.2".to_owned());
+        .unwrap_or_else(|| "—".to_owned());
 
     let pressure_str = str_field(cur, "pressure")
         .map(str::to_owned)
