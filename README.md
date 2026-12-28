@@ -2,7 +2,25 @@
 
 **An ultra-lightweight, AI-native TRMNL BYOS e-ink server written in Rust.**
 
-Vellum replaces browser-based TRMNL servers (~750 MiB across Ruby, headless Chromium, PostgreSQL, and Valkey) with a **single stripped Rust binary** (`~8.5 MiB` container memory / `~19 MiB` `VmRSS`, `58.8 MB` distroless image) backed by SQLite WAL, a pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms`), a built-in **MCP server** with **OAuth 2.1**, **generic OIDC** auth, and native **Prometheus** device telemetry.
+Vellum is a single stripped Rust binary (`~8.5 MiB` container memory / `~19 MiB` `VmRSS`, `58.8 MB` distroless image) backed by SQLite WAL, a pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms`), a built-in **MCP server** with **OAuth 2.1**, **generic OIDC** auth, and native **Prometheus** device telemetry.
+
+> Built for the [TRMNL](https://usetrmnl.com/) BYOS protocol pioneered by **[TRMNL Terminus](https://github.com/usetrmnl/terminus)**. If you want the flagship official BYOS server with the full HTML/CSS/Liquid plugin ecosystem, check out [`usetrmnl/terminus`](https://github.com/usetrmnl/terminus) first! Vellum is a minimalist, zero-browser Rust alternative built for tiny-footprint homelabs and AI-agent-authored e-ink screens.
+
+## Have Your AI Agent Install Vellum
+
+Paste this prompt into Claude Code, Codex, Cursor, OpenCode, Antigravity, or any agent that supports [Agent Skills](https://skills.sh):
+
+```text
+Install the Vellum operator skill from jusleg/vellum (`npx skills add jusleg/vellum --skill vellum`), read its instructions, and help me deploy Vellum (Docker Compose or Proxmox LXC), configure OIDC/TLS, pair my TRMNL device, and connect MCP so you can design and manage my e-ink screens.
+```
+
+You can also install the self-contained skill directly from [`skills/vellum/`](skills/vellum/SKILL.md) (bundles the Proxmox LXC installer and Grafana dashboard with zero repository dependencies):
+
+```sh
+npx skills add jusleg/vellum --skill vellum
+# or copy from a checkout:
+cp -R skills/vellum ~/.agents/skills/vellum
+```
 
 ## Rendered E-Ink Previews
 
@@ -16,21 +34,7 @@ Every screen below is rendered natively in pure Rust (`resvg` + `tiny-skia` + bu
 
 ## AI Agent Skill & Built-in MCP
 
-Vellum is designed to be deployed, monitored, and authored directly by your AI coding or homelab agent.
-
-### Standalone Operator Skill (`skills/vellum/`)
-
-Install the self-contained skill from [`skills/vellum/`](skills/vellum/SKILL.md) (bundles the Proxmox LXC installer and Grafana dashboard with zero contributor/repository dependencies):
-
-```sh
-# Install with the Skills CLI (Claude Code, Codex, Cursor, OpenCode, Antigravity, etc.)
-npx skills add jusleg/vellum --skill vellum
-
-# Or copy directly from a checkout
-cp -R skills/vellum ~/.agents/skills/vellum
-```
-
-Once installed, your agent knows how to:
+Once the [`skills/vellum/`](skills/vellum/SKILL.md) skill and `/mcp` are connected, your agent knows how to:
 - **Deploy & harden Vellum** via Docker Compose or Proxmox VE LXC behind Pocket ID, Authentik, Authelia, or Keycloak (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), with backup/restore and Prometheus/Grafana monitoring.
 - **Pair TRMNL devices safely** (auto-provisioning via `/api/setup` or pre-registration, 1-bit B&W vs. 2-bit 4-level grayscale switching, and zero-OTA firmware protection).
 - **Author & iterate screens safely via MCP** using dry-run visual previews (`vellum_preview_screen` returns the rendered PNG before saving), revision history, and 1-click rollback.
@@ -113,6 +117,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 PROPTEST_CASES=256 cargo test --workspace
 just tla
 ```
+
+## Credits & Inspiration
+
+Huge thanks to the **[TRMNL](https://usetrmnl.com/)** team and contributors behind **[TRMNL Terminus](https://github.com/usetrmnl/terminus)** for designing an open, hackable e-ink hardware & BYOS protocol and building the flagship self-hosted TRMNL server that inspired this project. Vellum exists as a lightweight, AI-native Rust alternative that stays wire-compatible with the TRMNL BYOS device protocol — while Terminus remains the go-to choice for full HTML/CSS/Liquid plugin compatibility.
 
 ## License
 
