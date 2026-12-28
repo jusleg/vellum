@@ -49,7 +49,7 @@ Vellum implements RFC 9728 (`/.well-known/oauth-protected-resource`), RFC 8414 (
 
 1. **Inspect existing state first:**
    - Call `vellum_list_screens` and `vellum_get_device_health` to learn the target device's `width`, `height`, and `bit_depth`.
-   - **When editing an existing screen**, ALWAYS call `vellum_get_screen` first and note its current `revision`, `auto_alert`, `dither`, `bit_depth`, `definition_json`, and `data_json`. Omitting optional fields in `vellum_upsert_screen` resets them to defaults (`auto_alert: false`, `data: {}`, `bit_depth: 1`), so pass the existing values back!
+   - **When editing an existing screen**, ALWAYS call `vellum_get_screen` first and note its `current_revision`, `auto_alert`, `dither`, `bit_depth`, `definition_json`, and `data_json` (`definition_json` and `data_json` are returned as JSON strings, so JSON-decode them before passing `definition`/`data` back as objects). Omitting optional fields in `vellum_upsert_screen` resets them to defaults (`auto_alert: false`, `data: {}`, `bit_depth: 1`), so pass the existing values back!
 2. **Dry-run preview:** Call `vellum_preview_screen` with the device's `width`/`height`/`bit_depth` and inspect the returned base64 PNG for contrast and zero clipped text.
 3. **Commit:** Call `vellum_upsert_screen` with a concise `note` (e.g. `"add daily brief"`).
 4. **Undo if needed:** Call `vellum_rollback_screen` with the previous revision number. *(Note: rollback restores `definition`, `data`, `kind`, `preset_name`, `dither`, and `bit_depth`, while keeping the screen's current `title` and `auto_alert`.)*
@@ -61,6 +61,8 @@ Vellum implements RFC 9728 (`/.well-known/oauth-protected-resource`), RFC 8414 (
 Top-level `definition` fields: `version` (`1`), `title`, optional `header` (`{ eyebrow, headline, inverted, badges }`), required `body` (tagged by `"type"`), and optional `footer`.
 
 Available `body` block `"type"` values (11): `columns`, `rows`, `grid`, `status_list`, `host_card`, `bar_chart`, `sparkline`, `forecast_strip`, `metric_banner`, `brief_card`, `weather_hero`.
+
+Preview first (`vellum_preview_screen`), then save with `vellum_upsert_screen` (adding `"slug"`, `"title"`, and `"note"`):
 
 ```json
 {
@@ -81,13 +83,14 @@ Available `body` block `"type"` values (11): `columns`, `rows`, `grid`, `status_
       },
       "body": {
         "type": "brief_card",
-        "eyebrow": "AGENDA",
-        "headline": "Clear morning — 2 meetings after 13:00",
+        "title": "Clear morning — 2 meetings after 13:00",
+        "subtitle": "Updated 08:00",
         "bullets": [
           "13:30 — Architecture sync",
           "16:00 — Weekly homelab review"
         ],
-        "meta": "Updated 08:00"
+        "paragraphs": [],
+        "inverted": false
       },
       "footer": "VELLUM · MCP"
     }
@@ -97,7 +100,7 @@ Available `body` block `"type"` values (11): `columns`, `rows`, `grid`, `status_
 
 ### Mode 2: Sanitized Raw SVG (`kind: "svg"`)
 
-Pass `definition` as an SVG string (max **`2 MiB`**). Vellum strips disallowed elements (`<script>`, `<foreignObject>`, `on*`, external URLs, unsafe CSS) and **rejects** XML DTDs (`<!DOCTYPE`/`<!ENTITY`), nesting depth > 48, and nested `<use>` reference chains:
+Pass `definition` as an SVG string (max **`2 MiB`**). Vellum strips disallowed elements (`<script>`, `<foreignObject>`, `on*`, external URLs, unsafe CSS) and **rejects** XML DTDs (`<!DOCTYPE`/`<!ENTITY`), nesting depth > 48, and nested `<use>` reference chains. Preview with `vellum_preview_screen` (omit `slug`/`title`/`note`), then commit with `vellum_upsert_screen`:
 
 ```json
 {
@@ -114,7 +117,7 @@ Pass `definition` as an SVG string (max **`2 MiB`**). Vellum strips disallowed e
 
 ### Mode 3: Raster Image Passthrough (`kind: "image"`)
 
-Pass base64-encoded PNG/JPEG/WebP (max **`2 MiB`** decoded) in `definition` (or `{ "image_base64": "..." }`) with `dither` (`atkinson`, `floyd_steinberg`, `ordered`, or `threshold`) and `bit_depth` (`1` or `2`):
+Pass base64-encoded PNG/JPEG/WebP (max **`2 MiB`** decoded) in `definition` (or `{ "image_base64": "..." }`) with `dither` (`atkinson`, `floyd_steinberg`, `ordered`, or `threshold`) and `bit_depth` (`1` or `2`). Preview first (`vellum_preview_screen`), then commit with `vellum_upsert_screen` (adding `slug`/`title`/`note`):
 
 ```json
 {
@@ -123,7 +126,9 @@ Pass base64-encoded PNG/JPEG/WebP (max **`2 MiB`** decoded) in `definition` (or 
     "kind": "image",
     "dither": "atkinson",
     "bit_depth": 2,
-    "definition": { "image_base64": "<base64-png-or-jpeg>" }
+    "definition": {
+      "image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    }
   }
 }
 ```
@@ -134,10 +139,37 @@ Pass base64-encoded PNG/JPEG/WebP (max **`2 MiB`** decoded) in `definition` (or 
 
 | `preset_name` | Key `data` fields |
 |---|---|
-| `homelab-command` | `eyebrow`, `headline`, `down_count` (nonnegative int), `services` (`[{ name, up (bool), ping_ms (int), uptime_pct (float), beats (bool[]) }]`), `hosts` (`[{ name, cpu_pct, mem_pct, detail }]`), `updated_at` |
-| `infra-containers` | `eyebrow`, `headline`, `hosts` (array of host cards), `containers` / `bars` (array of bar metrics), `updated_at` |
+| `homelab-command` | `eyebrow`, `headline`, `down_count` (nonnegative int), `services` (`[{ name, up (bool), ping_ms (int), uptime_pct (float), beats (bool[]) }]`), `hosts` (`[{ name, meta, cpu_pct, ram_pct, disk_pct }]`), `updated_at` |
+| `infra-containers` | `eyebrow`, `headline`, `hosts` (`[{ name, meta, cpu_pct, ram_pct, disk_pct }]`), `containers` (`[{ label, value, display_value }]`), `updated_at` |
 | `weather` | `location`, `timezone_abbreviation`, `temp_unit`, `current` (`temperature_2m`, `apparent_temperature`, `relative_humidity_2m`, `weather_code`, `wind_speed_10m`, `surface_pressure`, `uv_index`), `hourly`, `daily`, `updated_at` |
 | `alert-pin` | `title`, `message`, `severity` (`warn` \| `critical`), `key` |
+
+Example `preset` call (preview with `vellum_preview_screen` omitting `slug`/`title`/`auto_alert`/`note`, or save with `vellum_upsert_screen`):
+
+```json
+{
+  "name": "vellum_upsert_screen",
+  "arguments": {
+    "slug": "homelab-command",
+    "title": "Homelab Command Center",
+    "kind": "preset",
+    "preset_name": "homelab-command",
+    "auto_alert": true,
+    "bit_depth": 1,
+    "data": {
+      "eyebrow": "HOMELAB COMMAND",
+      "down_count": 0,
+      "services": [
+        { "name": "Gateway", "up": true, "ping_ms": 12, "uptime_pct": 99.98 }
+      ],
+      "hosts": [
+        { "name": "node-01", "meta": "4c / 16G", "cpu_pct": 22, "ram_pct": 48, "disk_pct": 35 }
+      ]
+    },
+    "note": "configure homelab preset"
+  }
+}
+```
 
 ## 5. Scoped Webhooks (`POST /api/webhooks/:slug`)
 

@@ -61,11 +61,12 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
+    # Build inside Debian 12 (bookworm, glibc 2.36) so dynamically linked binaries
+    # run cleanly on Debian 12 Proxmox LXCs and newer Linux distros.
+    container:
+      image: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binary
         run: |
@@ -87,9 +88,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download release artifacts
+      - name: Download binary artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: vellum-server-*
           path: dist
           merge-multiple: true
 
@@ -99,6 +101,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
             --generate-notes \

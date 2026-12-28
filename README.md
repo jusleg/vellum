@@ -4,7 +4,7 @@
 
 Vellum replaces browser-based TRMNL servers (~750 MiB across Ruby, headless Chromium, PostgreSQL, and Valkey) with a **single stripped Rust binary** (`~8.6 MiB` container memory / `~19 MiB` `VmRSS`, `58.7 MB` distroless image) backed by SQLite WAL, a pure-Rust SVG/dither renderer, a built-in **MCP server** for AI agents, **generic OIDC** auth, and native **Prometheus** device telemetry.
 
-> **Status (Phase 1–4 implemented):** Core TRMNL BYOS protocol (`/api/setup`, `/api/display`, `/api/log`, `/screens/:hash.png`), SQLite WAL persistence, pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms` in `--release`), Smart Scheduler (`proptest` + `stateright` + TLA+ `Scheduler.tla`), scoped webhooks, Open-Meteo poller, dedicated internal Prometheus `/metrics`, built-in Streamable HTTP `/mcp` server (all 12 AI tools + OAuth 2.1 PKCE with granular permission consent), generic OIDC (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), pure-Rust `askama` + HTMX operational Admin UI, minimal distroless Docker packaging (`deploy/Dockerfile`, `deploy/compose.example.yaml`), Proxmox LXC installer (`deploy/proxmox-lxc.sh`), Grafana dashboard (`deploy/grafana-dashboard.json`), and standalone end-user agent skill (`skills/vellum/`) are ready. Next up: shadow deployment, device cutover, and Phase 5 public release.
+> **Status:** Core TRMNL BYOS protocol (`/api/setup`, `/api/display`, `/api/log`, `/screens/:hash.png`), SQLite WAL persistence, pure-Rust multi-resolution e-ink renderer (`~6–7 ms`), Smart Scheduler, scoped webhooks, Open-Meteo weather poller, dedicated Prometheus `/metrics`, built-in Streamable HTTP `/mcp` server (12 AI tools + OAuth 2.1 PKCE with granular permission consent), generic OIDC (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), pure-Rust Admin UI, distroless Docker image (`58.8 MB`, `~8.5 MiB` container memory), Proxmox LXC installer, Grafana dashboard, and standalone `skills/vellum/` operator skill are implemented. Prebuilt GHCR images and GitHub Release binaries publish automatically on tagged releases (`v*`).
 
 ## Highlights
 
@@ -38,14 +38,16 @@ crates/
 
 ```sh
 cp deploy/compose.example.yaml compose.yaml
-# Edit VELLUM_PUBLIC_BASE_URL, VELLUM_DEVICE_BASE_URL, and OIDC_* values
+# Set OIDC_CLIENT_ID / OIDC_CLIENT_SECRET in .env and edit URLs in compose.yaml.
+# Before the first tagged release (`v*`), uncomment the `build:` block in compose.yaml
+# (and comment `image:`) to build locally from source.
 docker compose up -d
 curl -fsS http://127.0.0.1:2300/up
 ```
 
 ### Proxmox VE LXC
 
-Run on a Proxmox VE host as `root`:
+Run on a Proxmox VE host as `root` (pass `VELLUM_BINARY_PATH=/path/to/vellum-server` if installing from a locally built Linux binary before a tagged release):
 
 ```sh
 CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm ./deploy/proxmox-lxc.sh

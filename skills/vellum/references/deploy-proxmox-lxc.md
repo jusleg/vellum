@@ -70,15 +70,16 @@ VELLUM_TIMEZONE=UTC \
 
 ## 3. Configure OIDC & Restart
 
-`/etc/vellum/vellum.env` is created with placeholder `OIDC_*` values (so `/up` passes immediately, while browser login returns `503` until real OIDC credentials are configured — see [oidc-tls.md](oidc-tls.md)).
+`/etc/vellum/vellum.env` is created with `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET` left blank (so `/up` passes immediately while `/auth/login` cleanly returns `503 Service Unavailable` until real OIDC credentials are configured — see [oidc-tls.md](oidc-tls.md)).
 
-Edit `/etc/vellum/vellum.env` safely without relying on a TTY inside `pct exec` (pull → edit on host → push back with mode `0640`, group `vellum`):
+Edit `/etc/vellum/vellum.env` safely using a private `0600` temp file (avoids world-readable temp files and needs no TTY inside `pct exec`):
 
 ```sh
-pct pull 210 /etc/vellum/vellum.env /tmp/vellum.env
-nano /tmp/vellum.env
-pct push 210 /tmp/vellum.env /etc/vellum/vellum.env --perms 0640 --group vellum
-rm -f /tmp/vellum.env
+TMP_ENV="$(mktemp)" && chmod 600 "$TMP_ENV"
+pct pull 210 /etc/vellum/vellum.env "$TMP_ENV"
+nano "$TMP_ENV"
+pct push 210 "$TMP_ENV" /etc/vellum/vellum.env --perms 0640 --group vellum
+rm -f "$TMP_ENV"
 pct exec 210 -- systemctl restart vellum
 pct exec 210 -- systemctl status vellum --no-pager
 ```

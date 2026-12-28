@@ -17,11 +17,11 @@ Check how your TRMNL firmware obtains its API key **before** creating a device i
 
 ### Method A: Stock TRMNL Auto-Provisioning (`GET /api/setup`)
 
-1. Set `VELLUM_ALLOW_DEVICE_SETUP=true` and restart Vellum.
+1. Set `VELLUM_ALLOW_DEVICE_SETUP=true` and apply the change (`docker compose up -d` for Docker Compose — note `docker compose restart` does **not** reload updated env vars — or `systemctl restart vellum` on Proxmox LXC).
 2. Put your TRMNL device into Wi-Fi setup portal mode, set **Custom Server** to `VELLUM_DEVICE_BASE_URL` (e.g. `http://192.0.2.10:2300`), and save.
 3. On first boot, the device calls `GET /api/setup` with header `ID: <MAC>`, receives its `api_key`, `friendly_id`, and welcome PNG, and starts polling `/api/display`.
 4. Confirm the device appears in `/ui/devices`.
-5. **Immediately set `VELLUM_ALLOW_DEVICE_SETUP=false` and restart Vellum** so unauthenticated clients cannot register rogue devices.
+5. **Immediately set `VELLUM_ALLOW_DEVICE_SETUP=false` and apply the change (`docker compose up -d` or `systemctl restart vellum`)** so unauthenticated clients cannot register rogue devices.
 
 ### Method B: Pre-Register in Admin UI (Manual API Key Entry Only)
 

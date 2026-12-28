@@ -66,41 +66,60 @@ case "$HOST_UNAME_M" in
   x86_64|amd64)
     LXC_ARCH="amd64"
     RUST_TARGET="x86_64-unknown-linux-gnu"
+    EXPECTED_ELF_MACHINE="3e00"
     ;;
   aarch64|arm64)
     LXC_ARCH="arm64"
     RUST_TARGET="aarch64-unknown-linux-gnu"
+    EXPECTED_ELF_MACHINE="b700"
     ;;
   *)
     die "Unsupported host architecture: ${HOST_UNAME_M} (expected x86_64/amd64 or aarch64/arm64)"
     ;;
 esac
 
+ASSET_NAME="vellum-server-${RUST_TARGET}"
 if [[ "$VELLUM_VERSION" == "latest" ]]; then
-  RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/latest/download/vellum-server-${RUST_TARGET}"
+  RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/latest/download/${ASSET_NAME}"
+  RELEASE_API_URL="https://api.github.com/repos/${VELLUM_REPO}/releases/latest"
 else
-  RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/download/${VELLUM_VERSION}/vellum-server-${RUST_TARGET}"
+  RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/download/${VELLUM_VERSION}/${ASSET_NAME}"
+  RELEASE_API_URL="https://api.github.com/repos/${VELLUM_REPO}/releases/tags/${VELLUM_VERSION}"
 fi
+PRIVATE_ASSET_URL=""
 
 # Preflight binary source BEFORE creating any Proxmox container so a missing binary
 # or unreleased GitHub tag never leaves a half-configured LXC behind.
 if [[ -n "$VELLUM_BINARY_PATH" ]]; then
   [[ -f "$VELLUM_BINARY_PATH" ]] || die "VELLUM_BINARY_PATH='${VELLUM_BINARY_PATH}' does not exist."
   if [[ "$DRY_RUN" != "1" ]]; then
-    # Verify ELF magic bytes (`7f 45 4c 46`) so a macOS/wrong-OS binary is caught immediately.
+    # Verify ELF magic (`7f 45 4c 46`) AND little-endian e_machine matching target arch.
     MAGIC="$(od -An -tx1 -N4 "$VELLUM_BINARY_PATH" | tr -d ' \n')"
     [[ "$MAGIC" == "7f454c46" ]] \
       || die "VELLUM_BINARY_PATH='${VELLUM_BINARY_PATH}' is not a Linux ELF binary (build on Linux ${LXC_ARCH})."
+    ELF_MACHINE="$(od -An -tx1 -j18 -N2 "$VELLUM_BINARY_PATH" | tr -d ' \n')"
+    [[ "$ELF_MACHINE" == "$EXPECTED_ELF_MACHINE" ]] \
+      || die "VELLUM_BINARY_PATH='${VELLUM_BINARY_PATH}' ELF architecture (${ELF_MACHINE}) does not match host ${LXC_ARCH} (expected ${EXPECTED_ELF_MACHINE})."
   fi
 else
   if [[ "$DRY_RUN" != "1" ]]; then
-    log "Preflight-checking release binary URL: ${RELEASE_URL}"
-    CURL_PREFLIGHT=(curl -fsIL -o /dev/null)
     if [[ -n "$GITHUB_TOKEN" ]]; then
-      CURL_PREFLIGHT+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+      log "Preflight-checking private GitHub Release asset '${ASSET_NAME}' via API..."
+      PRIVATE_ASSET_URL="$(curl -fsSL \
+        -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+        -H "Accept: application/vnd.github+json" \
+        "$RELEASE_API_URL" \
+        | awk -v name="\"${ASSET_NAME}\"" '
+            /"url":.*"releases\/assets\// { url=$2; gsub(/[",]/, "", url) }
+            $0 ~ ("\"name\": *" name) { print url; exit }
+          ')"
+      [[ -n "$PRIVATE_ASSET_URL" ]] \
+        || die "Asset '${ASSET_NAME}' not found via ${RELEASE_API_URL}. Publish a tagged release first, or pass VELLUM_BINARY_PATH."
+    else
+      log "Preflight-checking release binary URL: ${RELEASE_URL}"
+      curl -fsIL -o /dev/null "$RELEASE_URL" \
+        || die "Release binary not reachable at ${RELEASE_URL}. Publish a tagged release first, set GITHUB_TOKEN for private releases, or build on Linux ${LXC_ARCH} and pass VELLUM_BINARY_PATH."
     fi
-    "${CURL_PREFLIGHT[@]}" "$RELEASE_URL" \
-      || die "Release binary not reachable at ${RELEASE_URL}. Publish a tagged release first, or build locally on Linux ${LXC_ARCH} and pass VELLUM_BINARY_PATH=/path/to/vellum-server."
   fi
 fi
 
@@ -188,11 +207,14 @@ else
   else
     TMP_BIN="$(mktemp)"
     trap 'rm -f "$TMP_BIN"' EXIT
-    CURL_DL=(curl -fsSL "$RELEASE_URL" -o "$TMP_BIN")
-    if [[ -n "$GITHUB_TOKEN" ]]; then
-      CURL_DL+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    if [[ -n "$PRIVATE_ASSET_URL" ]]; then
+      curl -fsSL \
+        -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+        -H "Accept: application/octet-stream" \
+        "$PRIVATE_ASSET_URL" -o "$TMP_BIN"
+    else
+      curl -fsSL "$RELEASE_URL" -o "$TMP_BIN"
     fi
-    "${CURL_DL[@]}"
     pct push "$CTID" "$TMP_BIN" /usr/local/bin/vellum-server --perms 0755
     rm -f "$TMP_BIN"
     trap - EXIT
@@ -226,10 +248,11 @@ VELLUM_ALLOW_DEVICE_SETUP=false
 VELLUM_CRITICAL_BATTERY_VOLTS=3.30
 
 # Configure generic OIDC (PKCE S256), then run: systemctl restart vellum
+# Left blank initially so /auth/login cleanly returns 503 until configured.
 VELLUM_AUTH_MODE=oidc
-OIDC_ISSUER_URL=https://auth.example.com
-OIDC_CLIENT_ID=replace-me
-OIDC_CLIENT_SECRET=replace-me
+OIDC_ISSUER_URL=
+OIDC_CLIENT_ID=
+OIDC_CLIENT_SECRET=
 OIDC_ALLOWED_GROUPS=admins
 ENVEOF
 chown root:vellum /etc/vellum/vellum.env
@@ -280,8 +303,9 @@ log "Vellum LXC ready!"
 log "  CTID:      ${CTID}"
 log "  LAN IP:    ${LXC_IP}"
 log "  Health:    http://${LXC_IP}:2300/up"
-log "  Next step: replace placeholder OIDC_* values in /etc/vellum/vellum.env, then restart:"
-log "    pct pull ${CTID} /etc/vellum/vellum.env /tmp/vellum.env && nano /tmp/vellum.env"
-log "    pct push ${CTID} /tmp/vellum.env /etc/vellum/vellum.env --perms 0640 --group vellum && rm -f /tmp/vellum.env"
+log "  Next step: fill in OIDC_* values in /etc/vellum/vellum.env, then restart:"
+log "    TMP_ENV=\"\$(mktemp)\" && chmod 600 \"\$TMP_ENV\""
+log "    pct pull ${CTID} /etc/vellum/vellum.env \"\$TMP_ENV\" && nano \"\$TMP_ENV\""
+log "    pct push ${CTID} \"\$TMP_ENV\" /etc/vellum/vellum.env --perms 0640 --group vellum && rm -f \"\$TMP_ENV\""
 log "    pct exec ${CTID} -- systemctl restart vellum"
 log "  Metrics:   127.0.0.1:9102/metrics (change VELLUM_METRICS_BIND_ADDR only on a trusted LAN/VLAN)"

@@ -121,30 +121,37 @@ Vellum stores all persistent state in `/data/vellum.db` (SQLite WAL mode); `/dat
 
 ### Backup (Default Named Volume `vellum_data`)
 
-Stop Vellum briefly so SQLite WAL files are flushed cleanly, then archive `/data/vellum.db*`:
+Stop Vellum briefly so SQLite WAL files are consistent, then archive `vellum.db` (plus `-wal` / `-shm` if present) **inside** the helper container:
 
 ```sh
+BACKUP_FILE="vellum-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 docker compose stop vellum
 VOL="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' vellum)"
-docker run --rm -v "${VOL}:/data:ro" -v "$PWD:/backup" alpine:3.21 \
-  tar -czf "/backup/vellum-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /data vellum.db $(ls /data/vellum.db-wal /data/vellum.db-shm 2>/dev/null || true)
+docker run --rm -v "${VOL}:/data:ro" -v "$PWD:/backup" alpine:3.21 sh -eu -c '
+  cd /data
+  files="vellum.db"
+  [ -f vellum.db-wal ] && files="$files vellum.db-wal"
+  [ -f vellum.db-shm ] && files="$files vellum.db-shm"
+  tar -czf "/backup/$1" $files
+' -- "$BACKUP_FILE"
 docker compose start vellum
+echo "Created $BACKUP_FILE"
 ```
-
-*(Simpler alternative when Vellum is stopped cleanly: `tar -czf /backup/vellum-backup.tar.gz -C /data .` to capture the full `/data` directory.)*
 
 ### Restore (Default Named Volume `vellum_data`)
 
-1. Stop Vellum, clear any stale `-wal`/`-shm` files, extract the backup, and restore UID/GID `65532:65532` ownership:
+1. Verify the archive contains `vellum.db` **before** touching the live volume, then stop Vellum, clear stale `-wal`/`-shm` files, extract, and restore UID/GID `65532:65532` ownership:
 
 ```sh
+BACKUP_FILE="vellum-backup-YYYYMMDDTHHMMSSZ.tar.gz"  # set to your backup filename
+tar -tzf "$BACKUP_FILE" vellum.db >/dev/null         # fails fast if archive is missing or invalid
 docker compose stop vellum
 VOL="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' vellum)"
 docker run --rm -v "${VOL}:/data" -v "$PWD:/backup:ro" alpine:3.21 sh -eu -c '
   rm -f /data/vellum.db /data/vellum.db-wal /data/vellum.db-shm
-  tar -xzf "/backup/vellum-backup.tar.gz" -C /data
+  tar -xzf "/backup/$1" -C /data
   chown -R 65532:65532 /data
-'
+' -- "$BACKUP_FILE"
 docker compose start vellum
 docker exec vellum /usr/local/bin/vellum-server --healthcheck
 ```
