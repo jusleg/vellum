@@ -32,7 +32,7 @@ The Cargo workspace is partitioned so contributors or parallel agents can work w
 
 - [x] **Phase 0:** Private repository initialized, `SPEC.md`, `ROADMAP.md`, `AGENTS.md`, Cargo workspace scaffold, CI workflow, approve-from-proof verification contract & contributor skills.
 - [x] **Phase 1 (MVP):** TRMNL protocol + SQLite WAL + pure-Rust multi-resolution renderer + bundled fonts + golden PNGs + Smart Scheduler (`proptest` + `stateright` + `Scheduler.tla`) + scoped webhooks + Open-Meteo poller + dedicated `/metrics` + 3 built-in starter presets.
-- [ ] **Phase 2 (AI & Smart Scheduling):** `/mcp` server + alert pinning + quiet hours + raw SVG & Atkinson raster passthrough.
+- [x] **Phase 2 (AI & Smart Scheduling):** Built-in Streamable HTTP `/mcp` server with all 12 tools (including dry-run `vellum_preview_screen` base64 PNG, `vellum_rollback_screen`, alert pinning, playlist/quiet-hours control, raw SVG & Atkinson raster passthrough).
 - [ ] **Phase 3 (Admin UI & OIDC):** Pure-Rust SSR (`askama`) + HTMX operational Web UI behind generic OIDC (PKCE `S256` + group allowlist), verified end-to-end against a local Pocket ID Docker container with recorded `.mp4` PR walkthrough.
 - [ ] **Phase 4 (Packaging, End-User Skill & Shadow Cutover):** Multi-arch Docker image, `deploy/proxmox-lxc.sh`, standalone `skills/vellum/` end-user agent skill, shadow deploy, and device cutover.
 - [ ] **Phase 5 (Open Source):** Scrub review, polish README screenshots/examples, flip GitHub repo to public.
