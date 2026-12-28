@@ -4,7 +4,7 @@
 
 Vellum replaces browser-based TRMNL servers (~750 MiB across Ruby, headless Chromium, PostgreSQL, and Valkey) with a **single ~10–15 MiB static Rust binary** backed by SQLite, a pure-Rust SVG/dither renderer, a built-in **MCP server** for AI agents, **generic OIDC** auth, and native **Prometheus** device telemetry.
 
-> **Status (Phase 1–3 complete):** Core TRMNL BYOS protocol (`/api/setup`, `/api/display`, `/api/log`, `/screens/:hash.png`), SQLite WAL persistence, pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms` in `--release`), Smart Scheduler (`proptest` + `stateright` + TLA+ `Scheduler.tla`), scoped webhooks, Open-Meteo poller, dedicated internal Prometheus `/metrics`, built-in Streamable HTTP `/mcp` server (all 12 AI tools), generic OIDC (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), and pure-Rust `askama` + HTMX operational Admin UI are implemented and verified end-to-end (including against a local Pocket ID container). Next up: Phase 4 (Docker multi-arch image, Proxmox LXC script, and standalone `skills/vellum/` end-user skill).
+> **Status (Phase 1–4 implemented):** Core TRMNL BYOS protocol (`/api/setup`, `/api/display`, `/api/log`, `/screens/:hash.png`), SQLite WAL persistence, pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms` in `--release`), Smart Scheduler (`proptest` + `stateright` + TLA+ `Scheduler.tla`), scoped webhooks, Open-Meteo poller, dedicated internal Prometheus `/metrics`, built-in Streamable HTTP `/mcp` server (all 12 AI tools + OAuth 2.1 PKCE with granular permission consent), generic OIDC (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), pure-Rust `askama` + HTMX operational Admin UI, minimal distroless Docker packaging (`deploy/Dockerfile`, `deploy/compose.example.yaml`), Proxmox LXC installer (`deploy/proxmox-lxc.sh`), Grafana dashboard (`deploy/grafana-dashboard.json`), and standalone end-user agent skill (`skills/vellum/`) are ready. Next up: shadow deployment, device cutover, and Phase 5 public release.
 
 ## Highlights
 
@@ -32,7 +32,34 @@ crates/
   vellum-server/   Axum HTTP server: TRMNL API, webhooks, OIDC, /mcp, /metrics, embedded UI
 ```
 
-## Quickstart (Local Dev)
+## Quickstart
+
+### Docker Compose (Recommended)
+
+```sh
+cp deploy/compose.example.yaml compose.yaml
+# Edit VELLUM_PUBLIC_BASE_URL, VELLUM_DEVICE_BASE_URL, and OIDC_* values
+docker compose up -d
+curl -fsS http://127.0.0.1:2300/up
+```
+
+### Proxmox VE LXC
+
+Run on a Proxmox VE host as `root`:
+
+```sh
+CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm ./deploy/proxmox-lxc.sh
+```
+
+### End-User AI Agent Skill (`skills/vellum/`)
+
+Install the standalone operator skill into your AI coding/homelab agent (zero contributor/repo dependencies):
+
+```sh
+cp -R skills/vellum ~/.agents/skills/vellum
+```
+
+### Local Development
 
 ```sh
 cp .env.example .env
