@@ -1,19 +1,20 @@
 # Example production Docker Compose deployment for Vellum.
-# Copy to compose.yaml, fill in your domain/OIDC values, and run:
+# Copy to the repository root (or your deployment directory) as `compose.yaml`,
+# place secrets in an adjacent `.env` file, and run:
 #   docker compose up -d
 #
 # Guardrails:
-# - Runs non-root (UID 65532) on distroless with zero headless browser.
+# - Runs non-root (UID 65532) on distroless with zero headless browser (~9 MiB container RSS).
 # - Persists SQLite WAL database + content-addressed PNG cache in `vellum_data:/data`.
-# - Keeps `/metrics` on port 9102 isolated from the public app port 2300.
+# - Keeps `/metrics` on port 9102 bound to host loopback (127.0.0.1) only.
 
 services:
   vellum:
+    # Prebuilt multi-arch images are published on tagged releases (`v*`).
+    # To build directly from a local checkout, comment `image:` and uncomment `build:`.
     image: ghcr.io/jusleg/vellum:latest
-    # To build locally from this repository instead of pulling an image, comment `image:`
-    # above and uncomment the `build:` block below:
     # build:
-    #   context: ..
+    #   context: .
     #   dockerfile: deploy/Dockerfile
     container_name: vellum
     restart: unless-stopped
@@ -22,11 +23,13 @@ services:
     ports:
       # App, TRMNL device API, webhooks, /mcp, and Admin UI
       - "2300:2300"
-      # Optional: expose internal Prometheus metrics ONLY on localhost (or omit ports
-      # and scrape over a private Docker network with VELLUM_METRICS_BIND_ADDR=0.0.0.0:9102).
+      # Expose internal Prometheus metrics ONLY on host loopback (or omit this port
+      # mapping and scrape over a private Docker network).
       - "127.0.0.1:9102:9102"
     environment:
       VELLUM_BIND_ADDR: "0.0.0.0:2300"
+      # Bind 0.0.0.0 inside the container so Docker's host loopback mapping (127.0.0.1:9102)
+      # or a private monitoring network can reach /metrics.
       VELLUM_METRICS_BIND_ADDR: "0.0.0.0:9102"
       VELLUM_DATA_DIR: "/data"
       VELLUM_TIMEZONE: "UTC"
@@ -40,20 +43,20 @@ services:
 
       # Device safety defaults
       VELLUM_ALLOW_DEVICE_SETUP: "false"
-      VELLUM_LOW_BATTERY_VOLTS: "3.45"
       VELLUM_CRITICAL_BATTERY_VOLTS: "3.30"
 
       # Generic OIDC (PKCE S256) — Pocket ID, Authentik, Authelia, Keycloak, etc.
       # Register callback URL: https://vellum.example.com/auth/callback
+      # Set OIDC_CLIENT_ID and OIDC_CLIENT_SECRET in an adjacent `.env` file.
       VELLUM_AUTH_MODE: "oidc"
       OIDC_ISSUER_URL: "https://auth.example.com"
-      OIDC_CLIENT_ID: "replace-with-client-id"
-      OIDC_CLIENT_SECRET: "replace-with-client-secret"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET}"
       OIDC_ALLOWED_GROUPS: "admins"
 
       # Optional built-in Open-Meteo weather preset (omit lat/lon to disable polling)
-      # WEATHER_LATITUDE: "45.50"
-      # WEATHER_LONGITUDE: "-73.57"
+      # WEATHER_LATITUDE: "40.71"
+      # WEATHER_LONGITUDE: "-74.01"
       # WEATHER_LOCATION_NAME: "Example City"
       # WEATHER_POLL_MINUTES: "30"
     volumes:

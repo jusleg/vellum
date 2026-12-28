@@ -2,30 +2,31 @@
 # Proxmox VE unprivileged LXC installer for Vellum.
 #
 # Run this script on a Proxmox VE host (as root) to create a minimal Debian 12
-# unprivileged LXC container (~10-15 MiB steady-state RSS, 256 MiB container limit),
+# unprivileged LXC container (~10-20 MiB RSS, 256 MiB container RAM limit),
 # install `vellum-server`, configure a hardened systemd unit, and verify `/up`.
 #
 # Usage:
-#   CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm ./deploy/proxmox-lxc.sh
+#   CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm ./proxmox-lxc.sh
 #
 # Optional environment overrides:
-#   CTID                  Container ID (default: next free ID from `pvesh get /cluster/nextid`)
-#   CT_HOSTNAME           Container hostname (default: vellum)
-#   BRIDGE                Proxmox network bridge (default: vmbr0)
-#   VLAN_TAG              Optional 802.1Q VLAN tag (default: empty / untagged)
-#   IP_CONFIG             Proxmox net0 ip= value (default: dhcp; e.g. 192.0.2.10/24,gw=192.0.2.1)
-#   STORAGE               Rootfs storage pool (default: local-lvm)
-#   TEMPLATE_STORAGE      Template storage pool (default: local)
-#   CORES                 vCPU count (default: 1)
-#   MEMORY_MB             Container RAM limit in MiB (default: 256)
-#   DISK_GB               Rootfs size in GiB (default: 2)
-#   VELLUM_VERSION        Release tag to download from GitHub Releases (default: latest)
-#   VELLUM_REPO           GitHub repo slug (default: jusleg/vellum)
-#   VELLUM_BINARY_PATH    Optional local prebuilt `vellum-server` binary on the PVE host
-#                         (skips GitHub download when set — ideal for local/private builds)
+#   CTID                    Container ID (default: next free ID from `pvesh get /cluster/nextid`)
+#   CT_HOSTNAME             Container hostname (default: vellum)
+#   BRIDGE                  Proxmox network bridge (default: vmbr0)
+#   VLAN_TAG                Optional 802.1Q VLAN tag (default: empty / untagged)
+#   IP_CONFIG               Proxmox net0 ip= value (default: dhcp; e.g. 192.0.2.10/24,gw=192.0.2.1)
+#   STORAGE                 Rootfs storage pool (default: local-lvm)
+#   TEMPLATE_STORAGE        Template storage pool (default: local)
+#   CORES                   vCPU count (default: 1)
+#   MEMORY_MB               Container RAM limit in MiB (default: 256)
+#   DISK_GB                 Rootfs size in GiB (default: 2)
+#   VELLUM_VERSION          Release tag to download from GitHub Releases (default: latest)
+#   VELLUM_REPO             GitHub repo slug (default: jusleg/vellum)
+#   VELLUM_BINARY_PATH      Optional local prebuilt Linux `vellum-server` binary on the PVE host
+#                           (skips GitHub Releases download — ideal for local/private builds)
+#   GITHUB_TOKEN            Optional GitHub token used when downloading from a private release
 #   VELLUM_PUBLIC_BASE_URL  Initial VELLUM_PUBLIC_BASE_URL written to /etc/vellum/vellum.env
-#   VELLUM_TIMEZONE       Initial IANA timezone (default: UTC)
-#   DRY_RUN               Set to 1 to print commands without creating the container
+#   VELLUM_TIMEZONE         Initial IANA timezone (default: UTC)
+#   DRY_RUN                 Set to 1 to print commands without creating the container
 
 set -euo pipefail
 
@@ -42,6 +43,7 @@ DISK_GB="${DISK_GB:-2}"
 VELLUM_VERSION="${VELLUM_VERSION:-latest}"
 VELLUM_REPO="${VELLUM_REPO:-jusleg/vellum}"
 VELLUM_BINARY_PATH="${VELLUM_BINARY_PATH:-}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 VELLUM_PUBLIC_BASE_URL="${VELLUM_PUBLIC_BASE_URL:-https://vellum.example.com}"
 VELLUM_TIMEZONE="${VELLUM_TIMEZONE:-UTC}"
 
@@ -58,14 +60,54 @@ run() {
   fi
 }
 
+# Resolve target architecture matching the Proxmox VE host.
+HOST_UNAME_M="$(uname -m)"
+case "$HOST_UNAME_M" in
+  x86_64|amd64)
+    LXC_ARCH="amd64"
+    RUST_TARGET="x86_64-unknown-linux-gnu"
+    ;;
+  aarch64|arm64)
+    LXC_ARCH="arm64"
+    RUST_TARGET="aarch64-unknown-linux-gnu"
+    ;;
+  *)
+    die "Unsupported host architecture: ${HOST_UNAME_M} (expected x86_64/amd64 or aarch64/arm64)"
+    ;;
+esac
+
+if [[ "$VELLUM_VERSION" == "latest" ]]; then
+  RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/latest/download/vellum-server-${RUST_TARGET}"
+else
+  RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/download/${VELLUM_VERSION}/vellum-server-${RUST_TARGET}"
+fi
+
+# Preflight binary source BEFORE creating any Proxmox container so a missing binary
+# or unreleased GitHub tag never leaves a half-configured LXC behind.
+if [[ -n "$VELLUM_BINARY_PATH" ]]; then
+  [[ -f "$VELLUM_BINARY_PATH" ]] || die "VELLUM_BINARY_PATH='${VELLUM_BINARY_PATH}' does not exist."
+  if [[ "$DRY_RUN" != "1" ]]; then
+    # Verify ELF magic bytes (`7f 45 4c 46`) so a macOS/wrong-OS binary is caught immediately.
+    MAGIC="$(od -An -tx1 -N4 "$VELLUM_BINARY_PATH" | tr -d ' \n')"
+    [[ "$MAGIC" == "7f454c46" ]] \
+      || die "VELLUM_BINARY_PATH='${VELLUM_BINARY_PATH}' is not a Linux ELF binary (build on Linux ${LXC_ARCH})."
+  fi
+else
+  if [[ "$DRY_RUN" != "1" ]]; then
+    log "Preflight-checking release binary URL: ${RELEASE_URL}"
+    CURL_PREFLIGHT=(curl -fsIL -o /dev/null)
+    if [[ -n "$GITHUB_TOKEN" ]]; then
+      CURL_PREFLIGHT+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    fi
+    "${CURL_PREFLIGHT[@]}" "$RELEASE_URL" \
+      || die "Release binary not reachable at ${RELEASE_URL}. Publish a tagged release first, or build locally on Linux ${LXC_ARCH} and pass VELLUM_BINARY_PATH=/path/to/vellum-server."
+  fi
+fi
+
 if [[ "$DRY_RUN" != "1" ]]; then
   [[ "$(id -u)" -eq 0 ]] || die "Run this script as root on a Proxmox VE host."
   command -v pct >/dev/null 2>&1 || die "Proxmox 'pct' CLI not found."
   command -v pveam >/dev/null 2>&1 || die "Proxmox 'pveam' CLI not found."
-fi
-
-if [[ -n "$VELLUM_BINARY_PATH" && ! -f "$VELLUM_BINARY_PATH" ]]; then
-  die "VELLUM_BINARY_PATH='$VELLUM_BINARY_PATH' does not exist."
 fi
 
 if [[ -z "${CTID:-}" ]]; then
@@ -77,19 +119,19 @@ if [[ -z "${CTID:-}" ]]; then
 fi
 
 if [[ "$DRY_RUN" != "1" ]] && pct status "$CTID" >/dev/null 2>&1; then
-  die "Container CTID=$CTID already exists. Choose another CTID."
+  die "Container CTID=${CTID} already exists. Choose another CTID."
 fi
 
-# Resolve latest Debian 12 standard LXC template.
+# Resolve latest Debian 12 standard LXC template for this host architecture.
 if [[ "$DRY_RUN" == "1" ]]; then
-  TEMPLATE_NAME="debian-12-standard_12.7-1_amd64.tar.zst"
+  TEMPLATE_NAME="debian-12-standard_12.7-1_${LXC_ARCH}.tar.zst"
 else
   log "Refreshing Proxmox LXC template index..."
   pveam update >/dev/null
-  TEMPLATE_NAME="$(pveam available -section system | awk '/debian-12-standard_.*_amd64\.tar\./ {print $2}' | sort -V | tail -n1)"
-  [[ -n "$TEMPLATE_NAME" ]] || die "Could not find a debian-12-standard template via pveam."
-  if ! pveam list "$TEMPLATE_STORAGE" | grep -q "$TEMPLATE_NAME"; then
-    log "Downloading $TEMPLATE_NAME to $TEMPLATE_STORAGE..."
+  TEMPLATE_NAME="$(pveam available -section system | awk -v arch="$LXC_ARCH" '$2 ~ ("^debian-12-standard_.*_" arch "\\.tar\\.") {print $2}' | sort -V | tail -n1)"
+  [[ -n "$TEMPLATE_NAME" ]] || die "Could not find a debian-12-standard (${LXC_ARCH}) template via pveam."
+  if ! pveam list "$TEMPLATE_STORAGE" | grep -Fq "$TEMPLATE_NAME"; then
+    log "Downloading ${TEMPLATE_NAME} to ${TEMPLATE_STORAGE}..."
     pveam download "$TEMPLATE_STORAGE" "$TEMPLATE_NAME"
   fi
 fi
@@ -99,7 +141,7 @@ if [[ -n "$VLAN_TAG" ]]; then
   NET0="${NET0},tag=${VLAN_TAG}"
 fi
 
-log "Creating unprivileged LXC CTID=${CTID} (${CT_HOSTNAME}, ${CORES} vCPU, ${MEMORY_MB} MiB RAM, ${DISK_GB} GiB disk)..."
+log "Creating unprivileged LXC CTID=${CTID} (${CT_HOSTNAME}, ${LXC_ARCH}, ${CORES} vCPU, ${MEMORY_MB} MiB RAM, ${DISK_GB} GiB disk)..."
 run pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_NAME}" \
   --hostname "$CT_HOSTNAME" \
   --cores "$CORES" \
@@ -137,39 +179,41 @@ run pct exec "$CTID" -- bash -euo pipefail -c '
 '
 
 if [[ -n "$VELLUM_BINARY_PATH" ]]; then
-  log "Pushing local binary $VELLUM_BINARY_PATH into CTID=${CTID}..."
+  log "Pushing local binary ${VELLUM_BINARY_PATH} into CTID=${CTID}..."
   run pct push "$CTID" "$VELLUM_BINARY_PATH" /usr/local/bin/vellum-server --perms 0755
 else
-  log "Downloading vellum-server (${VELLUM_VERSION}) from GitHub Releases (${VELLUM_REPO})..."
-  run pct exec "$CTID" -- bash -euo pipefail -c "
-    ARCH=\$(dpkg --print-architecture)
-    case \"\$ARCH\" in
-      amd64) TARGET=\"x86_64-unknown-linux-gnu\" ;;
-      arm64) TARGET=\"aarch64-unknown-linux-gnu\" ;;
-      *) echo \"Unsupported architecture: \$ARCH\" >&2; exit 1 ;;
-    esac
-    if [[ \"${VELLUM_VERSION}\" == \"latest\" ]]; then
-      URL=\"https://github.com/${VELLUM_REPO}/releases/latest/download/vellum-server-\${TARGET}\"
-    else
-      URL=\"https://github.com/${VELLUM_REPO}/releases/download/${VELLUM_VERSION}/vellum-server-\${TARGET}\"
+  log "Downloading vellum-server (${RUST_TARGET}) from ${RELEASE_URL}..."
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "[dry-run] Would download ${RELEASE_URL} and push to /usr/local/bin/vellum-server in CTID=${CTID}"
+  else
+    TMP_BIN="$(mktemp)"
+    trap 'rm -f "$TMP_BIN"' EXIT
+    CURL_DL=(curl -fsSL "$RELEASE_URL" -o "$TMP_BIN")
+    if [[ -n "$GITHUB_TOKEN" ]]; then
+      CURL_DL+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
     fi
-    curl -fsSL \"\$URL\" -o /usr/local/bin/vellum-server
-    chmod 0755 /usr/local/bin/vellum-server
-  "
+    "${CURL_DL[@]}"
+    pct push "$CTID" "$TMP_BIN" /usr/local/bin/vellum-server --perms 0755
+    rm -f "$TMP_BIN"
+    trap - EXIT
+  fi
 fi
 
-LXC_IP="192.0.2.10"
-if [[ "$DRY_RUN" != "1" ]]; then
-  LXC_IP="$(pct exec "$CTID" -- ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -n1)"
-  LXC_IP="${LXC_IP:-127.0.0.1}"
+if [[ "$DRY_RUN" == "1" ]]; then
+  log "[dry-run] Would write /etc/vellum/vellum.env (mode 0640) and /etc/systemd/system/vellum.service"
+  log "[dry-run] Would enable & start vellum.service and verify --healthcheck"
+  log "[dry-run] Complete — no Proxmox container was created."
+  exit 0
 fi
+
+LXC_IP="$(pct exec "$CTID" -- ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+LXC_IP="${LXC_IP:-127.0.0.1}"
 
 log "Writing /etc/vellum/vellum.env (mode 0640, root:vellum) and hardened systemd service..."
-if [[ "$DRY_RUN" == "1" ]]; then
-  log "[dry-run] Would write /etc/vellum/vellum.env and /etc/systemd/system/vellum.service"
-else
-  pct exec "$CTID" -- bash -euo pipefail -c "cat > /etc/vellum/vellum.env <<'ENVEOF'
-# Vellum runtime configuration — edit OIDC settings before exposing publicly.
+pct exec "$CTID" -- bash -euo pipefail -c "cat > /etc/vellum/vellum.env <<'ENVEOF'
+# Vellum runtime configuration.
+# IMPORTANT: Replace the placeholder OIDC_* values below before opening the Admin UI
+# (otherwise /up passes while /auth/login returns 503).
 VELLUM_BIND_ADDR=0.0.0.0:2300
 VELLUM_METRICS_BIND_ADDR=127.0.0.1:9102
 VELLUM_PUBLIC_BASE_URL=${VELLUM_PUBLIC_BASE_URL}
@@ -179,10 +223,9 @@ VELLUM_TIMEZONE=${VELLUM_TIMEZONE}
 RUST_LOG=info,vellum_server=info
 
 VELLUM_ALLOW_DEVICE_SETUP=false
-VELLUM_LOW_BATTERY_VOLTS=3.45
 VELLUM_CRITICAL_BATTERY_VOLTS=3.30
 
-# Configure generic OIDC (PKCE S256) and restart: systemctl restart vellum
+# Configure generic OIDC (PKCE S256), then run: systemctl restart vellum
 VELLUM_AUTH_MODE=oidc
 OIDC_ISSUER_URL=https://auth.example.com
 OIDC_CLIENT_ID=replace-me
@@ -223,21 +266,22 @@ systemctl daemon-reload
 systemctl enable --now vellum.service
 "
 
-  log "Verifying /up healthcheck inside CTID=${CTID}..."
-  for _ in $(seq 1 10); do
-    if pct exec "$CTID" -- /usr/local/bin/vellum-server --healthcheck; then
-      break
-    fi
-    sleep 1
-  done
-  pct exec "$CTID" -- /usr/local/bin/vellum-server --healthcheck \
-    || die "vellum-server did not pass /up healthcheck; inspect: pct exec ${CTID} -- journalctl -u vellum -n 50"
-fi
+log "Verifying /up healthcheck inside CTID=${CTID}..."
+for _ in $(seq 1 10); do
+  if pct exec "$CTID" -- /usr/local/bin/vellum-server --healthcheck; then
+    break
+  fi
+  sleep 1
+done
+pct exec "$CTID" -- /usr/local/bin/vellum-server --healthcheck \
+  || die "vellum-server did not pass /up healthcheck; inspect: pct exec ${CTID} -- journalctl -u vellum -n 50"
 
 log "Vellum LXC ready!"
 log "  CTID:      ${CTID}"
 log "  LAN IP:    ${LXC_IP}"
 log "  Health:    http://${LXC_IP}:2300/up"
-log "  Config:    pct exec ${CTID} -- editor /etc/vellum/vellum.env"
-log "  Restart:   pct exec ${CTID} -- systemctl restart vellum"
+log "  Next step: replace placeholder OIDC_* values in /etc/vellum/vellum.env, then restart:"
+log "    pct pull ${CTID} /etc/vellum/vellum.env /tmp/vellum.env && nano /tmp/vellum.env"
+log "    pct push ${CTID} /tmp/vellum.env /etc/vellum/vellum.env --perms 0640 --group vellum && rm -f /tmp/vellum.env"
+log "    pct exec ${CTID} -- systemctl restart vellum"
 log "  Metrics:   127.0.0.1:9102/metrics (change VELLUM_METRICS_BIND_ADDR only on a trusted LAN/VLAN)"

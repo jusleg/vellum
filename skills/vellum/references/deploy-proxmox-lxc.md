@@ -2,33 +2,58 @@
 
 Vellum runs natively in a tiny unprivileged Debian 12 LXC container (`1 vCPU`, `256 MiB RAM`, `2 GiB disk`, systemd `MemoryMax=64M`) without needing Docker inside the container.
 
-## 1. Create the Container with `deploy/proxmox-lxc.sh`
+This skill bundles the installer script at **`scripts/proxmox-lxc.sh`** (relative to the skill directory — no Vellum Git checkout required).
 
-Run on your **Proxmox VE host** as `root`. Preview commands first with `DRY_RUN=1` if desired:
+## 1. Transfer & Preview `scripts/proxmox-lxc.sh`
+
+Copy the bundled installer to your Proxmox VE host (`root@<proxmox-host>`), make it executable, and preview commands with `DRY_RUN=1`:
 
 ```sh
-# Preview without modifying Proxmox
-DRY_RUN=1 CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm ./deploy/proxmox-lxc.sh
+# From your workstation (replace <skill-dir> with e.g. ~/.agents/skills/vellum)
+scp <skill-dir>/scripts/proxmox-lxc.sh root@<proxmox-host>:/root/proxmox-lxc.sh
+ssh root@<proxmox-host> 'chmod +x /root/proxmox-lxc.sh && DRY_RUN=1 CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm /root/proxmox-lxc.sh'
+```
 
-# Create container using a GitHub Release binary
+The script automatically matches your Proxmox host architecture (`amd64` or `arm64`) and **preflight-checks** binary availability before creating the container so a missing binary never leaves a half-configured LXC behind.
+
+## 2. Create the Container
+
+### Option A: From a Tagged GitHub Release (Public or Private)
+
+Run on your **Proxmox VE host** as `root`:
+
+```sh
 CTID=210 \
 CT_HOSTNAME=vellum \
 BRIDGE=vmbr0 \
 STORAGE=local-lvm \
 IP_CONFIG=192.0.2.10/24,gw=192.0.2.1 \
 VELLUM_PUBLIC_BASE_URL=https://vellum.example.com \
-VELLUM_TIMEZONE=America/Toronto \
-./deploy/proxmox-lxc.sh
+VELLUM_TIMEZONE=UTC \
+/root/proxmox-lxc.sh
 ```
 
-### Installing from a Local Prebuilt Binary
+*(If pulling from a private GitHub Release, export `GITHUB_TOKEN=<token>` before running.)*
 
-If you built `vellum-server` yourself (e.g. `cargo build --release -p vellum-server`), pass `VELLUM_BINARY_PATH` to skip downloading from GitHub Releases:
+### Option B: From a Local Prebuilt Linux Binary (Before Public Release)
+
+Build `vellum-server` on a **Linux machine matching your Proxmox host architecture** (e.g. Debian 12 `amd64` — do not pass a macOS binary; the script checks the ELF header):
+
+```sh
+# On a Linux amd64/arm64 build host with Rust installed:
+git clone https://github.com/jusleg/vellum.git
+cd vellum && cargo build --release --locked -p vellum-server
+scp target/release/vellum-server root@<proxmox-host>:/root/vellum-server
+```
+
+Then run on the Proxmox VE host:
 
 ```sh
 CTID=210 \
 VELLUM_BINARY_PATH=/root/vellum-server \
-./deploy/proxmox-lxc.sh
+VELLUM_PUBLIC_BASE_URL=https://vellum.example.com \
+VELLUM_TIMEZONE=UTC \
+/root/proxmox-lxc.sh
 ```
 
 ### Optional Network & Resource Overrides
@@ -43,15 +68,22 @@ VELLUM_BINARY_PATH=/root/vellum-server \
 | `STORAGE` | `local-lvm` | `nvme-pool` |
 | `CORES` / `MEMORY_MB` / `DISK_GB` | `1` / `256` / `2` | `1` / `256` / `4` |
 
-## 2. Configure OIDC & Restart
+## 3. Configure OIDC & Restart
 
-Edit `/etc/vellum/vellum.env` inside the container (mode `0640`, `root:vellum`):
+`/etc/vellum/vellum.env` is created with placeholder `OIDC_*` values (so `/up` passes immediately, while browser login returns `503` until real OIDC credentials are configured — see [oidc-tls.md](oidc-tls.md)).
+
+Edit `/etc/vellum/vellum.env` safely without relying on a TTY inside `pct exec` (pull → edit on host → push back with mode `0640`, group `vellum`):
 
 ```sh
-pct exec 210 -- editor /etc/vellum/vellum.env
+pct pull 210 /etc/vellum/vellum.env /tmp/vellum.env
+nano /tmp/vellum.env
+pct push 210 /tmp/vellum.env /etc/vellum/vellum.env --perms 0640 --group vellum
+rm -f /tmp/vellum.env
 pct exec 210 -- systemctl restart vellum
 pct exec 210 -- systemctl status vellum --no-pager
 ```
+
+*(Alternatively, run `pct enter 210` to open an interactive shell inside the container.)*
 
 Verify health:
 
@@ -60,21 +92,38 @@ pct exec 210 -- /usr/local/bin/vellum-server --healthcheck
 curl -fsS http://<lxc-ip>:2300/up
 ```
 
-## 3. Upgrading the Binary
+## 4. Upgrading the Binary (with Backup & Rollback)
+
+Back up the SQLite database, keep the previous binary as `.bak`, install the new binary, and verify with a retry loop:
 
 ```sh
+pct exec 210 -- systemctl stop vellum
+pct exec 210 -- cp -a /var/lib/vellum/vellum.db "/var/lib/vellum/vellum.db.bak-$(date -u +%Y%m%dT%H%M%SZ)"
 pct push 210 /path/to/new/vellum-server /usr/local/bin/vellum-server.new --perms 0755
 pct exec 210 -- bash -euo pipefail -c '
+  cp -a /usr/local/bin/vellum-server /usr/local/bin/vellum-server.bak
   mv /usr/local/bin/vellum-server.new /usr/local/bin/vellum-server
+  systemctl start vellum
+  for _ in $(seq 1 10); do
+    if /usr/local/bin/vellum-server --healthcheck; then exit 0; fi
+    sleep 1
+  done
+  echo "Healthcheck failed — rolling back to previous binary" >&2
+  mv /usr/local/bin/vellum-server.bak /usr/local/bin/vellum-server
   systemctl restart vellum
-  /usr/local/bin/vellum-server --healthcheck
+  exit 1
 '
 ```
 
-SQLite migrations run automatically and idempotently on startup (`BEGIN IMMEDIATE`).
+SQLite schema migrations run automatically and idempotently on startup.
 
-## 4. Monitoring & Logs
+## 5. Monitoring & Logs
 
 - **Logs:** `pct exec 210 -- journalctl -u vellum -f`
 - **Memory usage:** `pct exec 210 -- systemctl show vellum -p MemoryCurrent`
-- **Prometheus:** By default `VELLUM_METRICS_BIND_ADDR=127.0.0.1:9102`. To scrape from another host on a trusted LAN/VLAN, set `VELLUM_METRICS_BIND_ADDR=<lxc-ip>:9102` and restrict port `9102` to your Prometheus server IP in Proxmox Firewall.
+- **Prometheus:** By default `VELLUM_METRICS_BIND_ADDR=127.0.0.1:9102`. To scrape from a Prometheus host on a trusted LAN/VLAN, set `VELLUM_METRICS_BIND_ADDR=<lxc-ip>:9102`, restrict port `9102` to your Prometheus IP in Proxmox Firewall, and import this skill's bundled `assets/grafana-dashboard.json`.
+
+## Next Steps
+
+- Configure OIDC login and HTTPS/LAN URLs: [oidc-tls.md](oidc-tls.md)
+- Pair your TRMNL display and set up playlists: [trmnl-pairing.md](trmnl-pairing.md)
