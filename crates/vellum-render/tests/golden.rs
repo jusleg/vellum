@@ -593,6 +593,17 @@ fn sanitizer_blocks_deep_nesting_and_use_billion_laughs() {
         sanitize_svg(use_bomb).is_err(),
         "nested <use> inside <defs> must be rejected"
     );
+
+    // Top-level <g id="..."> <use> DAG outside <defs>/<symbol> must also be rejected!
+    let top_level_dag = r##"<svg viewBox="0 0 100 100">
+        <g id="l0"><rect width="10" height="10"/></g>
+        <g id="l1"><use href="#l0"/><use href="#l0"/></g>
+        <g id="l2"><use href="#l1"/><use href="#l1"/></g>
+    </svg>"##;
+    assert!(
+        sanitize_svg(top_level_dag).is_err(),
+        "top-level <use> reference chain must be rejected"
+    );
 }
 
 #[test]

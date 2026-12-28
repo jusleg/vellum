@@ -1,23 +1,26 @@
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use axum::Router;
-use axum::extract::{Query, State};
-use axum::http::header::{COOKIE, LOCATION, SET_COOKIE};
+use axum::extract::{Form, Query, State};
+use axum::http::header::{COOKIE, LOCATION, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Duration, Utc};
-use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+use chrono::{DateTime, Duration, Utc};
+use jsonwebtoken::jwk::{JwkSet, PublicKeyUse};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
+use vellum_store::{constant_time_eq_hex, sha256_hex};
 
 use crate::config::{AuthMode, OidcConfig};
 use crate::state::AppState;
@@ -25,9 +28,12 @@ use crate::state::AppState;
 pub const SESSION_COOKIE_NAME: &str = "vellum_session";
 const PENDING_AUTH_TTL_MINS: i64 = 10;
 const SESSION_TTL_DAYS: i64 = 7;
+const DISCOVERY_TTL_SECS: i64 = 3600;
 
 #[derive(Debug, Clone)]
 pub struct AuthenticatedAdmin {
+    pub session_key: String,
+    pub csrf_token: String,
     pub subject: String,
     pub display_name: String,
     pub email: Option<String>,
@@ -45,10 +51,12 @@ pub struct OidcDiscovery {
     pub userinfo_endpoint: Option<String>,
 }
 
+type CachedDiscovery = Option<(OidcDiscovery, DateTime<Utc>)>;
+
 #[derive(Clone)]
 pub struct OidcRuntime {
     http: reqwest::Client,
-    discovery: Arc<RwLock<Option<OidcDiscovery>>>,
+    discovery: Arc<RwLock<CachedDiscovery>>,
 }
 
 impl Default for OidcRuntime {
@@ -61,6 +69,7 @@ impl OidcRuntime {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(StdDuration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("vellum-oidc/0.1")
             .build()
             .expect("failed to build OIDC HTTP client");
@@ -71,7 +80,10 @@ impl OidcRuntime {
     }
 
     pub async fn get_discovery(&self, cfg: &OidcConfig) -> anyhow::Result<OidcDiscovery> {
-        if let Some(cached) = self.discovery.read().await.clone() {
+        let now = Utc::now();
+        if let Some((cached, fetched_at)) = self.discovery.read().await.clone()
+            && now - fetched_at < Duration::seconds(DISCOVERY_TTL_SECS)
+        {
             return Ok(cached);
         }
         let url = format!("{}/.well-known/openid-configuration", cfg.issuer_url);
@@ -83,7 +95,38 @@ impl OidcRuntime {
             .error_for_status()?
             .json()
             .await?;
-        *self.discovery.write().await = Some(doc.clone());
+
+        // OIDC Discovery §4.3: returned issuer MUST exactly match configured issuer URL.
+        if doc.issuer.trim_end_matches('/') != cfg.issuer_url.trim_end_matches('/') {
+            anyhow::bail!(
+                "OIDC discovery issuer '{}' does not match configured OIDC_ISSUER_URL '{}'",
+                doc.issuer,
+                cfg.issuer_url
+            );
+        }
+
+        // Validate all discovered endpoint schemes (HTTPS required; loopback HTTP allowed
+        // only when the configured issuer itself is loopback HTTP).
+        let allow_loopback_http = is_loopback_http_url(&cfg.issuer_url);
+        for (name, ep) in [
+            (
+                "authorization_endpoint",
+                doc.authorization_endpoint.as_str(),
+            ),
+            ("token_endpoint", doc.token_endpoint.as_str()),
+            ("jwks_uri", doc.jwks_uri.as_str()),
+        ] {
+            if !is_allowed_oidc_endpoint(ep, allow_loopback_http) {
+                anyhow::bail!("disallowed OIDC {name} URL: '{ep}'");
+            }
+        }
+        if let Some(ui_ep) = doc.userinfo_endpoint.as_deref()
+            && !is_allowed_oidc_endpoint(ui_ep, allow_loopback_http)
+        {
+            anyhow::bail!("disallowed OIDC userinfo_endpoint URL: '{ui_ep}'");
+        }
+
+        *self.discovery.write().await = Some((doc.clone(), now));
         Ok(doc)
     }
 }
@@ -178,12 +221,17 @@ async fn handle_login(
             return (StatusCode::BAD_GATEWAY, "invalid OIDC provider config").into_response();
         }
     };
+    let scope = if oidc_cfg.allowed_groups.is_empty() {
+        "openid profile email"
+    } else {
+        "openid profile email groups"
+    };
     auth_url
         .query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &oidc_cfg.client_id)
         .append_pair("redirect_uri", &callback_uri)
-        .append_pair("scope", "openid profile email groups")
+        .append_pair("scope", scope)
         .append_pair("state", &raw_state)
         .append_pair("nonce", &nonce)
         .append_pair("code_challenge", &code_challenge)
@@ -290,7 +338,7 @@ async fn handle_callback(
             .into_response();
     };
 
-    // Fetch JWKS and verify signature, iss, aud, exp, and nonce (`INV-SEC-03`).
+    // Fetch JWKS and verify signature, asymmetric alg allowlist, iss, aud, exp, and nonce (`INV-SEC-03`).
     let jwks: JwkSet = match state.oidc.http.get(&discovery.jwks_uri).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json().await {
             Ok(set) => set,
@@ -305,7 +353,7 @@ async fn handle_callback(
     let claims = match verify_id_token(
         &id_token,
         &jwks,
-        &discovery.issuer,
+        &oidc_cfg.issuer_url,
         &oidc_cfg.client_id,
         &pending.nonce,
     ) {
@@ -337,6 +385,7 @@ async fn handle_callback(
     let mut groups = extract_groups(&claims);
 
     // Optional userinfo enrichment if groups or email are absent in id_token.
+    // OIDC Core §5.3.4: MUST verify userinfo `sub` matches ID token `sub`.
     if (groups.is_empty() || email.is_none())
         && let (Some(userinfo_url), Some(access_token)) =
             (&discovery.userinfo_endpoint, &token_resp.access_token)
@@ -349,6 +398,7 @@ async fn handle_callback(
             .await
         && resp.status().is_success()
         && let Ok(ui_claims) = resp.json::<Value>().await
+        && ui_claims.get("sub").and_then(Value::as_str) == Some(subject.as_str())
     {
         if email.is_none() {
             email = ui_claims
@@ -369,26 +419,18 @@ async fn handle_callback(
     }
 
     // Enforce `OIDC_ALLOWED_GROUPS` (`INV-SEC-03`).
-    if !oidc_cfg.allowed_groups.is_empty() {
-        let allowed = groups.iter().any(|g| {
-            oidc_cfg
-                .allowed_groups
-                .iter()
-                .any(|req| req.eq_ignore_ascii_case(g))
-        });
-        if !allowed {
-            tracing::warn!(
-                subject = %subject,
-                user_groups = ?groups,
-                allowed_groups = ?oidc_cfg.allowed_groups,
-                "OIDC user denied by OIDC_ALLOWED_GROUPS"
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                "your account is not in an allowed OIDC group",
-            )
-                .into_response();
-        }
+    if !is_group_allowed(&groups, &oidc_cfg.allowed_groups) {
+        tracing::warn!(
+            subject = %subject,
+            user_groups = ?groups,
+            allowed_groups = ?oidc_cfg.allowed_groups,
+            "OIDC user denied by OIDC_ALLOWED_GROUPS"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            "your account is not in an allowed OIDC group",
+        )
+            .into_response();
     }
 
     let expires_at = now + Duration::days(SESSION_TTL_DAYS);
@@ -418,9 +460,10 @@ async fn handle_callback(
         SESSION_TTL_DAYS * 86_400
     );
 
+    let safe_redirect = sanitize_next_path(Some(&pending.redirect_to));
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::FOUND;
-    if let Ok(loc) = HeaderValue::from_str(&pending.redirect_to) {
+    if let Ok(loc) = HeaderValue::from_str(&safe_redirect) {
         resp.headers_mut().insert(LOCATION, loc);
     }
     if let Ok(cval) = HeaderValue::from_str(&cookie) {
@@ -429,7 +472,22 @@ async fn handle_callback(
     resp
 }
 
-async fn handle_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn handle_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(fields): Form<HashMap<String, String>>,
+) -> Response {
+    if let Some(admin) = resolve_admin_session(&state, &headers)
+        && let Err(resp) = verify_csrf_request(
+            &state,
+            &headers,
+            &admin,
+            fields.get("_csrf").map(String::as_str),
+        )
+    {
+        return resp;
+    }
+
     if let Some(token) = extract_session_cookie(&headers) {
         let _ = state.store.delete_session(&token);
     }
@@ -451,10 +509,12 @@ async fn handle_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     resp
 }
 
-/// Resolves the current admin session for UI routes.
+/// Resolves the current admin session for UI routes, re-checking `OIDC_ALLOWED_GROUPS`.
 pub fn resolve_admin_session(state: &AppState, headers: &HeaderMap) -> Option<AuthenticatedAdmin> {
     if state.config.auth_mode == AuthMode::None {
         return Some(AuthenticatedAdmin {
+            session_key: "dev-local".to_owned(),
+            csrf_token: state.dev_csrf_token.clone(),
             subject: "dev-local".to_owned(),
             display_name: "Local Dev (Auth Disabled)".to_owned(),
             email: None,
@@ -465,19 +525,113 @@ pub fn resolve_admin_session(state: &AppState, headers: &HeaderMap) -> Option<Au
 
     let token = extract_session_cookie(headers)?;
     let session = state.store.get_valid_session(&token, Utc::now()).ok()??;
+    if let Some(oidc_cfg) = &state.config.oidc
+        && !is_group_allowed(&session.groups, &oidc_cfg.allowed_groups)
+    {
+        return None;
+    }
+
     let display_name = session
         .name
         .clone()
         .or_else(|| session.email.clone())
         .unwrap_or_else(|| session.subject.clone());
+    let csrf_token = derive_csrf_token(&token);
 
     Some(AuthenticatedAdmin {
+        session_key: session.id,
+        csrf_token,
         subject: session.subject,
         display_name,
         email: session.email,
         groups: session.groups,
         auth_bypassed: false,
     })
+}
+
+/// Enforces defense-in-depth CSRF protection for all browser POST mutations:
+/// 1. `Sec-Fetch-Site` (when present) MUST be `same-origin` (blocks both `cross-site` and sibling-subdomain `same-site`).
+/// 2. `Origin` (when present) MUST strictly match `public_base_url` origin.
+/// 3. Submitted `_csrf` synchronizer token MUST constant-time match the session's CSRF token.
+pub fn verify_csrf_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    admin: &AuthenticatedAdmin,
+    submitted_csrf: Option<&str>,
+) -> Result<(), Response> {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !sfs.eq_ignore_ascii_case("same-origin")
+    {
+        return Err((StatusCode::FORBIDDEN, "cross-origin request blocked").into_response());
+    }
+
+    if let Some(origin_hdr) = headers.get(ORIGIN).and_then(|v| v.to_str().ok())
+        && !origin_matches_base_url(origin_hdr, &state.config.public_base_url)
+    {
+        return Err((StatusCode::FORBIDDEN, "origin mismatch blocked").into_response());
+    }
+
+    let Some(token) = submitted_csrf.filter(|s| !s.is_empty()) else {
+        return Err((StatusCode::FORBIDDEN, "missing CSRF token").into_response());
+    };
+    if !constant_time_eq_hex(token, &admin.csrf_token) {
+        return Err((StatusCode::FORBIDDEN, "invalid CSRF token").into_response());
+    }
+
+    Ok(())
+}
+
+fn derive_csrf_token(session_token: &str) -> String {
+    sha256_hex(format!("vellum-csrf-v1:{session_token}").as_bytes())
+}
+
+fn origin_matches_base_url(origin_hdr: &str, base_url: &str) -> bool {
+    let (Ok(origin), Ok(base)) = (
+        reqwest::Url::parse(origin_hdr),
+        reqwest::Url::parse(base_url),
+    ) else {
+        return false;
+    };
+    origin.scheme() == base.scheme()
+        && origin.host_str() == base.host_str()
+        && origin.port_or_known_default() == base.port_or_known_default()
+}
+
+fn is_group_allowed(user_groups: &[String], allowed_groups: &[String]) -> bool {
+    if allowed_groups.is_empty() {
+        return true;
+    }
+    user_groups
+        .iter()
+        .any(|g| allowed_groups.iter().any(|req| req.eq_ignore_ascii_case(g)))
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        parsed.host(),
+        Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost")
+    ) || matches!(parsed.host(), Some(url::Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST)
+        || matches!(parsed.host(), Some(url::Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST)
+}
+
+fn is_allowed_oidc_endpoint(raw: &str, allow_loopback_http: bool) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.host().is_none() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => true,
+        "http" if allow_loopback_http => is_loopback_http_url(raw),
+        _ => false,
+    }
 }
 
 pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
@@ -499,6 +653,21 @@ pub fn pkce_s256_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+fn is_allowed_asymmetric_alg(alg: Algorithm) -> bool {
+    matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::EdDSA
+    )
+}
+
 fn verify_id_token(
     id_token: &str,
     jwks: &JwkSet,
@@ -507,6 +676,13 @@ fn verify_id_token(
     expected_nonce: &str,
 ) -> Result<Value, String> {
     let header = decode_header(id_token).map_err(|e| format!("invalid JWT header: {e}"))?;
+    if !is_allowed_asymmetric_alg(header.alg) {
+        return Err(format!(
+            "disallowed JWT signing algorithm: {:?}",
+            header.alg
+        ));
+    }
+
     let jwk = if let Some(kid) = &header.kid {
         jwks.find(kid)
             .ok_or_else(|| format!("signing key '{kid}' not found in JWKS"))?
@@ -515,6 +691,18 @@ fn verify_id_token(
     } else {
         return Err("JWT header missing kid and JWKS has multiple keys".to_owned());
     };
+
+    if matches!(jwk.common.public_key_use, Some(PublicKeyUse::Encryption)) {
+        return Err("refusing to verify JWT with encryption-only JWK".to_owned());
+    }
+    if let Some(key_alg) = jwk.common.key_algorithm
+        && format!("{key_alg:?}") != format!("{:?}", header.alg)
+    {
+        return Err(format!(
+            "JWT alg {:?} does not match JWK alg {key_alg:?}",
+            header.alg
+        ));
+    }
 
     let decoding_key =
         DecodingKey::from_jwk(jwk).map_err(|e| format!("unsupported JWK key: {e}"))?;
@@ -564,11 +752,29 @@ fn extract_groups(claims: &Value) -> Vec<String> {
     }
 }
 
-fn sanitize_next_path(next: Option<&str>) -> String {
-    match next {
-        Some(p) if p.starts_with('/') && !p.starts_with("//") => p.to_owned(),
-        _ => "/".to_owned(),
+/// Strictly validates an internal post-login `next` path against open redirects
+/// (blocks `//evil.com`, `/\evil.com`, control chars like `/%09/evil.com`, and host changes).
+pub fn sanitize_next_path(next: Option<&str>) -> String {
+    let Some(p) = next else {
+        return "/".to_owned();
+    };
+    if !p.starts_with('/')
+        || p.starts_with("//")
+        || p.contains('\\')
+        || p.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return "/".to_owned();
     }
+    let Ok(base) = reqwest::Url::parse("https://vellum.invalid") else {
+        return "/".to_owned();
+    };
+    let Ok(resolved) = base.join(p) else {
+        return "/".to_owned();
+    };
+    if resolved.scheme() != "https" || resolved.host_str() != Some("vellum.invalid") {
+        return "/".to_owned();
+    }
+    p.to_owned()
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -581,4 +787,33 @@ fn random_b64url(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_next_path_blocks_open_redirect_variants() {
+        assert_eq!(sanitize_next_path(Some("/")), "/");
+        assert_eq!(sanitize_next_path(Some("/ui/tokens")), "/ui/tokens");
+        assert_eq!(
+            sanitize_next_path(Some("/oauth/authorize?client_id=abc&state=1")),
+            "/oauth/authorize?client_id=abc&state=1"
+        );
+        for evil in [
+            "https://evil.example/",
+            "//evil.example/",
+            "/\\evil.example/",
+            "/\t/evil.example/",
+            "/\r\nSet-Cookie: a=b",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(
+                sanitize_next_path(Some(evil)),
+                "/",
+                "expected open redirect blocked for {evil:?}"
+            );
+        }
+    }
 }

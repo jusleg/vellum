@@ -11,6 +11,8 @@
 //!   any non-local `url(...)` references from `href`, `xlink:href`, `style`, and
 //!   paint/clip/mask attributes.
 
+use std::collections::HashMap;
+
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::error::RenderError;
@@ -165,10 +167,33 @@ pub fn sanitize_svg(input: &str) -> Result<String, RenderError> {
         )));
     }
 
+    // Pre-index all element IDs so we can block `<use>` chains targeting ANY element
+    // (including top-level `<g id="...">`, `<pattern>`, `<mask>`, `<clipPath>`) whose
+    // subtree itself contains a `<use>` element — eliminating exponential DAG expansion.
+    let mut id_map: HashMap<&str, Node<'_, '_>> = HashMap::new();
+    for node in doc.descendants() {
+        if node.is_element()
+            && let Some(id) = node.attribute("id")
+        {
+            id_map.entry(id).or_insert(node);
+        }
+    }
+
     let mut out = String::with_capacity(input.len().min(64 * 1024));
     let mut use_count = 0usize;
-    serialize_node(root, true, 0, false, &mut use_count, &mut out)?;
+    serialize_node(root, true, 0, false, &id_map, &mut use_count, &mut out)?;
     Ok(out)
+}
+
+fn subtree_contains_use(node: Node<'_, '_>, depth: usize) -> bool {
+    if depth > MAX_SVG_DEPTH {
+        return true;
+    }
+    if node.is_element() && node.tag_name().name() == "use" {
+        return true;
+    }
+    node.children()
+        .any(|child| subtree_contains_use(child, depth + 1))
 }
 
 fn serialize_node(
@@ -176,6 +201,7 @@ fn serialize_node(
     is_root: bool,
     depth: usize,
     in_reusable_def: bool,
+    id_map: &HashMap<&str, Node<'_, '_>>,
     use_count: &mut usize,
     out: &mut String,
 ) -> Result<(), RenderError> {
@@ -205,8 +231,20 @@ fn serialize_node(
     if tag == "use" {
         if in_reusable_def {
             return Err(RenderError::UnsafeSvg(
-                "nested <use> inside <defs> or <symbol> is forbidden".to_owned(),
+                "nested <use> inside reusable container (<defs>/<symbol>/<pattern>/<mask>/<clipPath>) is forbidden"
+                    .to_owned(),
             ));
+        }
+        for attr in node.attributes() {
+            if attr.name() == "href"
+                && let Some(target_id) = attr.value().trim().strip_prefix('#')
+                && let Some(&target_node) = id_map.get(target_id)
+                && subtree_contains_use(target_node, 0)
+            {
+                return Err(RenderError::UnsafeSvg(
+                    "nested <use> reference chain is forbidden".to_owned(),
+                ));
+            }
         }
         *use_count += 1;
         if *use_count > MAX_SVG_USE_ELEMENTS {
@@ -297,7 +335,8 @@ fn serialize_node(
         return Ok(());
     }
 
-    let child_in_reusable_def = in_reusable_def || matches!(tag, "defs" | "symbol");
+    let child_in_reusable_def =
+        in_reusable_def || matches!(tag, "defs" | "symbol" | "pattern" | "mask" | "clipPath");
     out.push('>');
     for child in node.children() {
         serialize_node(
@@ -305,6 +344,7 @@ fn serialize_node(
             false,
             depth + 1,
             child_in_reusable_def,
+            id_map,
             use_count,
             out,
         )?;

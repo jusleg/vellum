@@ -4,21 +4,23 @@ use std::sync::Arc;
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, PRAGMA};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use chrono::{Duration, Utc};
 use rust_embed::Embed;
 use serde::Deserialize;
 use vellum_core::scheduler::TimeWindow;
-use vellum_core::types::{AlertSeverity, BitDepth, RenderTarget, RevisionAuthor, TokenScope};
+use vellum_core::types::{
+    AlertSeverity, BitDepth, RenderTarget, RevisionAuthor, TokenScope, validate_slug,
+};
 use vellum_core::{DAYS_MASK_ALL, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use vellum_store::{
     RegisterDeviceInput, SetPlaylistInput, SetPlaylistItemInput, UpsertAlertPinInput,
 };
 
-use crate::oidc::{AuthenticatedAdmin, resolve_admin_session};
+use crate::oidc::{AuthenticatedAdmin, resolve_admin_session, verify_csrf_request};
 use crate::state::AppState;
 
 #[derive(Embed)]
@@ -100,6 +102,12 @@ struct ScreenCardView {
     preview_url: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CsrfOnlyForm {
+    #[serde(default, rename = "_csrf")]
+    csrf: String,
+}
+
 #[derive(Template)]
 #[template(path = "overview.html")]
 struct OverviewTemplate {
@@ -107,6 +115,7 @@ struct OverviewTemplate {
     active_nav: &'static str,
     auth_bypassed: bool,
     user_name: String,
+    csrf_token: String,
     flash_ok: Option<String>,
     flash_err: Option<String>,
     alerts: Vec<AlertRowView>,
@@ -138,6 +147,7 @@ struct ScreenDetailTemplate {
     active_nav: &'static str,
     auth_bypassed: bool,
     user_name: String,
+    csrf_token: String,
     flash_ok: Option<String>,
     flash_err: Option<String>,
     screen: ScreenDetailView,
@@ -186,6 +196,7 @@ struct DevicesTemplate {
     active_nav: &'static str,
     auth_bypassed: bool,
     user_name: String,
+    csrf_token: String,
     flash_ok: Option<String>,
     flash_err: Option<String>,
     created_device_key: Option<String>,
@@ -219,6 +230,7 @@ struct TokensTemplate {
     active_nav: &'static str,
     auth_bypassed: bool,
     user_name: String,
+    csrf_token: String,
     flash_ok: Option<String>,
     flash_err: Option<String>,
     created_token: Option<String>,
@@ -281,6 +293,7 @@ async fn handle_overview(
         active_nav: "screens",
         auth_bypassed: admin.auth_bypassed,
         user_name: admin.display_name,
+        csrf_token: admin.csrf_token,
         flash_ok: flash.ok,
         flash_err: flash.err,
         alerts,
@@ -290,6 +303,8 @@ async fn handle_overview(
 
 #[derive(Debug, Deserialize)]
 struct PinAlertForm {
+    #[serde(default, rename = "_csrf")]
+    csrf: String,
     key: String,
     title: String,
     message: String,
@@ -303,7 +318,7 @@ async fn handle_pin_alert(
     headers: HeaderMap,
     Form(form): Form<PinAlertForm>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&form.csrf)) {
         return resp;
     }
     let severity = match form.severity.as_str() {
@@ -311,12 +326,24 @@ async fn handle_pin_alert(
         _ => AlertSeverity::Warn,
     };
     let now = Utc::now();
-    let expires_at = form
+    let expires_at = match form
         .ttl_minutes
         .as_deref()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .filter(|m| (1..=525_600).contains(m))
-        .map(|m| now + Duration::minutes(m));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(m) if (1..=525_600).contains(&m) => Some(now + Duration::minutes(m)),
+            _ => {
+                return redirect_flash(
+                    "/",
+                    None,
+                    Some("TTL must be an integer between 1 and 525600 minutes"),
+                );
+            }
+        },
+    };
 
     match state.store.upsert_alert_pin(
         UpsertAlertPinInput {
@@ -342,16 +369,17 @@ async fn handle_clear_alert(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(key): Path<String>,
+    Form(csrf): Form<CsrfOnlyForm>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
     }
-    let decoded = url_decode_segment(&key);
+    // Axum's `Path` extractor already percent-decodes the route segment once.
     let now = Utc::now();
-    match state.store.clear_alert_pin(&decoded, now) {
+    match state.store.clear_alert_pin(&key, now) {
         Ok(_) => {
             state.refresh_active_alert_metrics(now);
-            redirect_flash("/", Some(&format!("Cleared alert '{decoded}'")), None)
+            redirect_flash("/", Some(&format!("Cleared alert '{key}'")), None)
         }
         Err(err) => redirect_flash("/", None, Some(&err.to_string())),
     }
@@ -403,6 +431,7 @@ async fn handle_screen_detail(
         active_nav: "screens",
         auth_bypassed: admin.auth_bypassed,
         user_name: admin.display_name,
+        csrf_token: admin.csrf_token,
         flash_ok: flash.ok,
         flash_err: flash.err,
         screen: ScreenDetailView {
@@ -424,9 +453,13 @@ async fn handle_render_screen(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(slug): Path<String>,
+    Form(csrf): Form<CsrfOnlyForm>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
+    }
+    if validate_slug(&slug).is_err() {
+        return redirect_flash("/", None, Some("Invalid screen slug"));
     }
     let Some(screen) = state.store.get_screen_by_slug(&slug).ok().flatten() else {
         return redirect_flash("/", None, Some("Screen not found"));
@@ -471,9 +504,13 @@ async fn handle_rollback_screen(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((slug, rev)): Path<(String, i64)>,
+    Form(csrf): Form<CsrfOnlyForm>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
+    }
+    if validate_slug(&slug).is_err() {
+        return redirect_flash("/", None, Some("Invalid screen slug"));
     }
     let now = Utc::now();
     match state.store.rollback_screen(
@@ -490,15 +527,24 @@ async fn handle_rollback_screen(
                 bit_depth: screen.bit_depth,
                 dither: screen.dither,
             };
-            let _ = state.ensure_screen_png(&screen, target, now, true);
-            redirect_flash(
-                &format!("/ui/screens/{slug}"),
-                Some(&format!(
-                    "Rolled back '{slug}' to #{rev} (created rev #{})",
-                    screen.current_revision
-                )),
-                None,
-            )
+            match state.ensure_screen_png(&screen, target, now, true) {
+                Ok(_) => redirect_flash(
+                    &format!("/ui/screens/{slug}"),
+                    Some(&format!(
+                        "Rolled back '{slug}' to #{rev} (created rev #{})",
+                        screen.current_revision
+                    )),
+                    None,
+                ),
+                Err(err) => redirect_flash(
+                    &format!("/ui/screens/{slug}"),
+                    None,
+                    Some(&format!(
+                        "Rolled back to #{rev} (rev #{}), but preview render failed: {err}",
+                        screen.current_revision
+                    )),
+                ),
+            }
         }
         Err(err) => redirect_flash(&format!("/ui/screens/{slug}"), None, Some(&err.to_string())),
     }
@@ -508,9 +554,13 @@ async fn handle_delete_screen(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(slug): Path<String>,
+    Form(csrf): Form<CsrfOnlyForm>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
+    }
+    if validate_slug(&slug).is_err() {
+        return redirect_flash("/", None, Some("Invalid screen slug"));
     }
     match state.store.delete_screen(&slug, false) {
         Ok(()) => {
@@ -535,6 +585,8 @@ async fn handle_devices(
 
 #[derive(Debug, Deserialize)]
 struct RegisterDeviceForm {
+    #[serde(default, rename = "_csrf")]
+    csrf: String,
     name: String,
     mac: String,
     #[serde(default)]
@@ -552,7 +604,7 @@ async fn handle_register_device(
     headers: HeaderMap,
     Form(form): Form<RegisterDeviceForm>,
 ) -> Response {
-    let admin = match require_admin_post(&state, &headers) {
+    let admin = match require_admin_post(&state, &headers, Some(&form.csrf)) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -591,9 +643,24 @@ async fn handle_save_playlist(
     Path(device_id): Path<String>,
     Form(fields): Form<HashMap<String, String>>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, fields.get("_csrf").map(String::as_str))
+    {
         return resp;
     }
+
+    // Preserve any MCP-configured `days_mask` on existing playlist items so editing
+    // quiet hours or item order in the Admin UI never silently wipes weekday schedules.
+    let existing_days: HashMap<String, u8> = state
+        .store
+        .get_playlist(&device_id)
+        .ok()
+        .map(|pl| {
+            pl.items
+                .into_iter()
+                .map(|it| (it.screen_id, it.days_mask))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let screens = state.store.list_screens().unwrap_or_default();
     let mut ranked: Vec<(i64, SetPlaylistItemInput)> = Vec::new();
@@ -608,6 +675,7 @@ async fn handle_save_playlist(
             .unwrap_or(0);
         let start_hour = parse_form_opt_u8(fields.get(&format!("start_{}", s.id)));
         let end_hour = parse_form_opt_u8(fields.get(&format!("end_{}", s.id)));
+        let days_mask = existing_days.get(&s.id).copied().unwrap_or(DAYS_MASK_ALL);
         ranked.push((
             pos,
             SetPlaylistItemInput {
@@ -615,7 +683,7 @@ async fn handle_save_playlist(
                 enabled: true,
                 start_hour,
                 end_hour,
-                days_mask: DAYS_MASK_ALL,
+                days_mask,
             },
         ));
     }
@@ -632,6 +700,13 @@ async fn handle_save_playlist(
     let quiet_refresh_secs = fields
         .get("quiet_refresh_secs")
         .and_then(|v| v.trim().parse::<u32>().ok());
+    if default_refresh_secs.is_some_and(|s| s < 60) || quiet_refresh_secs.is_some_and(|s| s < 60) {
+        return redirect_flash(
+            "/ui/devices",
+            None,
+            Some("Refresh intervals must be at least 60 seconds"),
+        );
+    }
 
     match state.store.set_playlist(
         &device_id,
@@ -662,6 +737,8 @@ async fn handle_tokens(
 
 #[derive(Debug, Deserialize)]
 struct CreateTokenForm {
+    #[serde(default, rename = "_csrf")]
+    csrf: String,
     name: String,
     scope: String,
     #[serde(default)]
@@ -673,7 +750,7 @@ async fn handle_create_token(
     headers: HeaderMap,
     Form(form): Form<CreateTokenForm>,
 ) -> Response {
-    let admin = match require_admin_post(&state, &headers) {
+    let admin = match require_admin_post(&state, &headers, Some(&form.csrf)) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -709,8 +786,9 @@ async fn handle_revoke_token(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Form(csrf): Form<CsrfOnlyForm>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
     }
     match state.store.revoke_token(&id, Utc::now()) {
@@ -723,8 +801,9 @@ async fn handle_revoke_oauth_token(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Form(csrf): Form<CsrfOnlyForm>,
 ) -> Response {
-    if let Err(resp) = require_admin_post(&state, &headers) {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
     }
     match state.store.revoke_oauth_token(&id, Utc::now()) {
@@ -841,11 +920,12 @@ fn render_devices_page(
         });
     }
 
-    render_template(DevicesTemplate {
+    render_template_no_store(DevicesTemplate {
         page_title: "Devices & Playlists".to_owned(),
         active_nav: "devices",
         auth_bypassed: admin.auth_bypassed,
         user_name: admin.display_name.clone(),
+        csrf_token: admin.csrf_token.clone(),
         flash_ok,
         flash_err,
         created_device_key,
@@ -905,11 +985,12 @@ fn render_tokens_page(
         })
         .collect();
 
-    render_template(TokensTemplate {
+    render_template_no_store(TokensTemplate {
         page_title: "Tokens".to_owned(),
         active_nav: "tokens",
         auth_bypassed: admin.auth_bypassed,
         user_name: admin.display_name.clone(),
+        csrf_token: admin.csrf_token.clone(),
         flash_ok,
         flash_err,
         created_token,
@@ -936,16 +1017,12 @@ fn require_admin_get(
 fn require_admin_post(
     state: &AppState,
     headers: &HeaderMap,
+    submitted_csrf: Option<&str>,
 ) -> Result<AuthenticatedAdmin, Response> {
     let Some(admin) = resolve_admin_session(state, headers) else {
         return Err((StatusCode::UNAUTHORIZED, "authentication required").into_response());
     };
-    // Cross-site request defense: reject cross-site browser mutations via Sec-Fetch-Site.
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
-        && sfs.eq_ignore_ascii_case("cross-site")
-    {
-        return Err((StatusCode::FORBIDDEN, "cross-site request blocked").into_response());
-    }
+    verify_csrf_request(state, headers, &admin, submitted_csrf)?;
     Ok(admin)
 }
 
@@ -957,6 +1034,15 @@ fn render_template<T: Template>(tmpl: T) -> Response {
             (StatusCode::INTERNAL_SERVER_ERROR, "template render failed").into_response()
         }
     }
+}
+
+fn render_template_no_store<T: Template>(tmpl: T) -> Response {
+    let mut resp = render_template(tmpl);
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
 }
 
 fn redirect_flash(base: &str, ok: Option<&str>, err: Option<&str>) -> Response {
@@ -1017,24 +1103,4 @@ fn url_encode_segment(raw: &str) -> String {
         }
     }
     out
-}
-
-fn url_decode_segment(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

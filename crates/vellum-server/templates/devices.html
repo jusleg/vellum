@@ -18,6 +18,7 @@
 <section class="panel">
   <h2>Register Device</h2>
   <form method="post" action="/ui/devices" class="form-grid" data-testid="form-register-device">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
     <label>Device Name
       <input type="text" name="name" placeholder="Living Room TRMNL" required data-testid="input-device-name">
     </label>
@@ -92,6 +93,7 @@
     </div>
 
     <form method="post" action="/ui/devices/{{ dev.id }}/playlist" data-testid="form-playlist-{{ dev.mac }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <h3 style="margin:14px 0 8px;font-size:14px">Playlist &amp; Quiet-Hours Schedule (cursor #{{ dev.cursor_index }})</h3>
       <div class="form-grid" style="margin-bottom:14px">
         <label>Default Refresh (secs)

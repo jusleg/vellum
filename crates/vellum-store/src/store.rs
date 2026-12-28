@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -6,6 +7,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use chrono_tz::Tz;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 use uuid::Uuid;
 use vellum_core::scheduler::{
     BatteryPinAction, ScheduleDecision, ScheduleInput, ScheduleSelection, SchedulerState,
@@ -22,13 +24,16 @@ use vellum_core::{
 
 use crate::auth::{
     CreatedOAuthToken, CreatedSession, CreatedToken, OAuthAuthCode, OAuthClient, OAuthTokenRecord,
-    OidcSession, PendingOidcAuth, compute_content_hash, constant_time_eq_hex, generate_friendly_id,
-    generate_secret_token, sha256_hex,
+    OidcSession, PendingOAuthConsent, PendingOidcAuth, compute_content_hash, constant_time_eq_hex,
+    generate_friendly_id, generate_secret_token, sha256_hex,
 };
 use crate::error::StoreError;
 use crate::migrations::run_migrations;
 
 pub const DEFAULT_DEVICE_LOG_RING_SIZE: usize = 100;
+const MAX_OAUTH_CLIENTS: i64 = 64;
+const MAX_PENDING_AUTH_ROWS: i64 = 256;
+const MAX_PENDING_CONSENT_ROWS: i64 = 256;
 
 /// Thread-safe SQLite store wrapping a synchronized `rusqlite::Connection` with WAL mode,
 /// `foreign_keys = ON`, `busy_timeout = 5000`, and automatic versioned migrations.
@@ -1896,6 +1901,20 @@ impl Store {
         let exp_str = fmt_ts(expires_at);
 
         let conn = self.lock()?;
+        // Opportunistically prune expired rows and bound pending table growth.
+        let _ = conn.execute(
+            "DELETE FROM oidc_pending_auth WHERE expires_at <= ?1",
+            params![now_str],
+        );
+        let _ = conn.execute(
+            "DELETE FROM oidc_pending_auth
+             WHERE state_hash IN (
+                 SELECT state_hash FROM oidc_pending_auth
+                 ORDER BY created_at DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_PENDING_AUTH_ROWS - 1],
+        );
         conn.execute(
             "INSERT INTO oidc_pending_auth (
                 state_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at
@@ -2001,6 +2020,10 @@ impl Store {
         let exp_str = fmt_ts(expires_at);
 
         let conn = self.lock()?;
+        let _ = conn.execute(
+            "DELETE FROM oidc_sessions WHERE expires_at <= ?1",
+            params![now_str],
+        );
         conn.execute(
             "INSERT INTO oidc_sessions (
                 id, token_hash, subject, email, name, groups_json, expires_at, created_at
@@ -2107,20 +2130,20 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<OAuthClient, StoreError> {
         let name = client_name.trim();
-        if name.is_empty() {
+        if name.is_empty() || name.len() > 128 {
             return Err(StoreError::InvalidInput(
-                "client_name cannot be empty".to_owned(),
+                "client_name must be 1..=128 characters".to_owned(),
             ));
         }
-        if redirect_uris.is_empty() {
+        if redirect_uris.is_empty() || redirect_uris.len() > 8 {
             return Err(StoreError::InvalidInput(
-                "redirect_uris must include at least one URI".to_owned(),
+                "redirect_uris must include between 1 and 8 URIs".to_owned(),
             ));
         }
         for uri in redirect_uris {
             if !is_safe_oauth_redirect_uri(uri) {
                 return Err(StoreError::InvalidInput(format!(
-                    "disallowed redirect_uri '{uri}': must use https:// or loopback http://localhost|127.0.0.1|[::1]"
+                    "disallowed redirect_uri '{uri}': must use https:// or loopback http://localhost|127.0.0.1|[::1] without userinfo or fragments"
                 )));
             }
         }
@@ -2131,14 +2154,41 @@ impl Store {
         let grants_json = serde_json::to_string(&grant_types)?;
         let now_str = fmt_ts(now);
 
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+        if count >= MAX_OAUTH_CLIENTS {
+            // Evict oldest clients with zero issued tokens to keep DCR bounded.
+            let to_evict = count - MAX_OAUTH_CLIENTS + 1;
+            tx.execute(
+                "DELETE FROM oauth_clients
+                 WHERE client_id IN (
+                     SELECT c.client_id FROM oauth_clients c
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id
+                     )
+                     ORDER BY c.created_at ASC
+                     LIMIT ?1
+                 )",
+                params![to_evict],
+            )?;
+            let remaining: i64 =
+                tx.query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
+            if remaining >= MAX_OAUTH_CLIENTS {
+                return Err(StoreError::InvalidInput(
+                    "maximum OAuth client registrations reached".to_owned(),
+                ));
+            }
+        }
+
+        tx.execute(
             "INSERT INTO oauth_clients (
                 client_id, client_name, redirect_uris_json, grant_types_json,
                 token_endpoint_auth_method, created_at
              ) VALUES (?1, ?2, ?3, ?4, 'none', ?5)",
             params![client_id, name, uris_json, grants_json, now_str],
         )?;
+        tx.commit()?;
 
         Ok(OAuthClient {
             client_id,
@@ -2148,6 +2198,132 @@ impl Store {
             token_endpoint_auth_method: "none".to_owned(),
             created_at: now,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_oauth_pending_consent(
+        &self,
+        session_key: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        state: &str,
+        requested_scopes: &[String],
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<String, StoreError> {
+        let consent_id = generate_secret_token("vlm_cns_");
+        let consent_id_hash = sha256_hex(consent_id.as_bytes());
+        let scopes_json = serde_json::to_string(requested_scopes)?;
+        let now_str = fmt_ts(now);
+
+        let conn = self.lock()?;
+        let _ = conn.execute(
+            "DELETE FROM oauth_pending_consent WHERE expires_at <= ?1",
+            params![now_str],
+        );
+        let _ = conn.execute(
+            "DELETE FROM oauth_pending_consent
+             WHERE consent_id_hash IN (
+                 SELECT consent_id_hash FROM oauth_pending_consent
+                 ORDER BY created_at DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![MAX_PENDING_CONSENT_ROWS - 1],
+        );
+        conn.execute(
+            "INSERT INTO oauth_pending_consent (
+                consent_id_hash, session_key, client_id, redirect_uri,
+                code_challenge, state, requested_scopes_json, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                consent_id_hash,
+                session_key,
+                client_id,
+                redirect_uri,
+                code_challenge,
+                state,
+                scopes_json,
+                fmt_ts(expires_at),
+                now_str,
+            ],
+        )?;
+        Ok(consent_id)
+    }
+
+    /// Atomically consumes a single-use OAuth consent transaction bound to `expected_session_key`.
+    pub fn consume_oauth_pending_consent(
+        &self,
+        plaintext_consent_id: &str,
+        expected_session_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PendingOAuthConsent>, StoreError> {
+        if plaintext_consent_id.is_empty() {
+            return Ok(None);
+        }
+        let candidate_hash = sha256_hex(plaintext_consent_id.as_bytes());
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = tx.execute(
+            "DELETE FROM oauth_pending_consent WHERE expires_at <= ?1",
+            params![now_str],
+        );
+
+        let rows: Vec<(String, PendingOAuthConsent)> = {
+            let mut stmt = tx.prepare(
+                "SELECT consent_id_hash, session_key, client_id, redirect_uri,
+                        code_challenge, state, requested_scopes_json, expires_at, created_at
+                 FROM oauth_pending_consent
+                 WHERE expires_at > ?1",
+            )?;
+            let mapped = stmt.query_map(params![now_str], |r| {
+                let scopes_raw: String = r.get(6)?;
+                let requested_scopes: Vec<String> =
+                    serde_json::from_str(&scopes_raw).unwrap_or_default();
+                Ok((
+                    r.get::<_, String>(0)?,
+                    PendingOAuthConsent {
+                        session_key: r.get(1)?,
+                        client_id: r.get(2)?,
+                        redirect_uri: r.get(3)?,
+                        code_challenge: r.get(4)?,
+                        state: r.get(5)?,
+                        requested_scopes,
+                        expires_at: parse_ts_col(r, 7)?,
+                        created_at: parse_ts_col(r, 8)?,
+                    },
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut matched: Option<(String, PendingOAuthConsent)> = None;
+        for (stored_hash, rec) in rows {
+            if constant_time_eq_hex(&candidate_hash, &stored_hash) {
+                matched = Some((stored_hash, rec));
+            }
+        }
+
+        if let Some((stored_hash, rec)) = matched {
+            if !constant_time_eq_hex(&rec.session_key, expected_session_key) {
+                tx.commit()?;
+                return Ok(None);
+            }
+            let deleted = tx.execute(
+                "DELETE FROM oauth_pending_consent WHERE consent_id_hash = ?1",
+                params![stored_hash],
+            )?;
+            tx.commit()?;
+            if deleted != 1 {
+                return Ok(None);
+            }
+            return Ok(Some(rec));
+        }
+
+        tx.commit()?;
+        Ok(None)
     }
 
     pub fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError> {
@@ -2197,7 +2373,12 @@ impl Store {
         let plaintext_code = generate_secret_token("vlm_code_");
         let code_hash = sha256_hex(plaintext_code.as_bytes());
         let scopes_json = serde_json::to_string(scopes)?;
+        let now_str = fmt_ts(now);
         let conn = self.lock()?;
+        let _ = conn.execute(
+            "DELETE FROM oauth_auth_codes WHERE expires_at <= ?1",
+            params![now_str],
+        );
         conn.execute(
             "INSERT INTO oauth_auth_codes (
                 code_hash, client_id, subject, redirect_uri, code_challenge,
@@ -2211,7 +2392,7 @@ impl Store {
                 code_challenge,
                 scopes_json,
                 fmt_ts(expires_at),
-                fmt_ts(now),
+                now_str,
             ],
         )?;
         Ok(plaintext_code)
@@ -2280,6 +2461,7 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<CreatedOAuthToken, StoreError> {
         let id = Uuid::new_v4().to_string();
+        let family_id = Uuid::new_v4().to_string();
         let access_token = generate_secret_token("vlm_oa_");
         let refresh_token = generate_secret_token("vlm_or_");
         let access_hash = sha256_hex(access_token.as_bytes());
@@ -2291,8 +2473,9 @@ impl Store {
         conn.execute(
             "INSERT INTO oauth_tokens (
                 id, client_id, client_name, subject, access_token_hash, refresh_token_hash,
-                scopes_json, expires_at, refresh_expires_at, last_used_at, created_at, revoked_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL)",
+                scopes_json, expires_at, refresh_expires_at, last_used_at, created_at, revoked_at,
+                family_id, rotated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL, ?11, NULL)",
             params![
                 id,
                 client_id,
@@ -2304,6 +2487,7 @@ impl Store {
                 fmt_ts(expires_at),
                 fmt_ts(refresh_expires_at),
                 now_str,
+                family_id,
             ],
         )?;
 
@@ -2335,14 +2519,15 @@ impl Store {
             return Ok(None);
         }
         let candidate_hash = sha256_hex(plaintext_token.as_bytes());
+        let now_str = fmt_ts(now);
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, client_id, client_name, subject, scopes_json, expires_at,
                     refresh_expires_at, last_used_at, created_at, revoked_at, access_token_hash
              FROM oauth_tokens
-             WHERE revoked_at IS NULL",
+             WHERE revoked_at IS NULL AND expires_at > ?1",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![now_str], |row| {
             let scopes_raw: String = row.get(4)?;
             let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
             let rec = OAuthTokenRecord {
@@ -2381,7 +2566,9 @@ impl Store {
         Ok(None)
     }
 
-    /// Atomically rotates an OAuth 2.1 refresh token into a fresh access + refresh token pair.
+    /// Atomically rotates an OAuth 2.1 refresh token into a fresh access + refresh token pair,
+    /// with OAuth 2.1 §4.3.1 reuse detection (replaying an already-rotated refresh token
+    /// immediately revokes the entire token family).
     pub fn rotate_oauth_refresh_token(
         &self,
         plaintext_refresh: &str,
@@ -2404,13 +2591,17 @@ impl Store {
             scopes: Vec<String>,
             old_ref_exp: Option<DateTime<Utc>>,
             stored_hash: String,
+            revoked_at: Option<String>,
+            rotated_at: Option<String>,
+            family_id: Option<String>,
         }
 
         let existing: Option<RefreshCandidate> = {
             let mut stmt = tx.prepare(
-                "SELECT id, client_name, subject, scopes_json, refresh_expires_at, refresh_token_hash
+                "SELECT id, client_name, subject, scopes_json, refresh_expires_at,
+                        refresh_token_hash, revoked_at, rotated_at, family_id
                  FROM oauth_tokens
-                 WHERE client_id = ?1 AND revoked_at IS NULL AND refresh_token_hash IS NOT NULL",
+                 WHERE client_id = ?1 AND refresh_token_hash IS NOT NULL",
             )?;
             let rows = stmt.query_map(params![client_id], |row| {
                 let scopes_raw: String = row.get(3)?;
@@ -2422,6 +2613,9 @@ impl Store {
                     scopes,
                     old_ref_exp: parse_opt_ts_col(row, 4)?,
                     stored_hash: row.get(5)?,
+                    revoked_at: row.get(6)?,
+                    rotated_at: row.get(7)?,
+                    family_id: row.get(8)?,
                 })
             })?;
             let mut found = None;
@@ -2440,22 +2634,43 @@ impl Store {
             subject,
             scopes,
             old_ref_exp,
+            revoked_at,
+            rotated_at,
+            family_id,
             ..
         }) = existing
         else {
             tx.commit()?;
             return Ok(None);
         };
+
+        let now_str = fmt_ts(now);
+
+        // OAuth 2.1 reuse detection: if an already-rotated or revoked refresh token is replayed,
+        // revoke the entire active token family immediately.
+        if rotated_at.is_some() || revoked_at.is_some() {
+            if let Some(fid) = family_id {
+                tx.execute(
+                    "UPDATE oauth_tokens SET revoked_at = ?1
+                     WHERE family_id = ?2 AND revoked_at IS NULL",
+                    params![now_str, fid],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(None);
+        }
+
         if old_ref_exp.is_some_and(|exp| exp <= now) {
             tx.commit()?;
             return Ok(None);
         }
 
-        // Revoke old token row and issue rotated pair in the same transaction.
-        let now_str = fmt_ts(now);
+        let effective_family = family_id.unwrap_or_else(|| old_id.clone());
+
+        // Mark old token row as rotated & revoked and issue rotated pair in the same family.
         tx.execute(
-            "UPDATE oauth_tokens SET revoked_at = ?1 WHERE id = ?2",
-            params![now_str, old_id],
+            "UPDATE oauth_tokens SET revoked_at = ?1, rotated_at = ?1, family_id = ?2 WHERE id = ?3",
+            params![now_str, effective_family, old_id],
         )?;
 
         let new_id = Uuid::new_v4().to_string();
@@ -2468,8 +2683,9 @@ impl Store {
         tx.execute(
             "INSERT INTO oauth_tokens (
                 id, client_id, client_name, subject, access_token_hash, refresh_token_hash,
-                scopes_json, expires_at, refresh_expires_at, last_used_at, created_at, revoked_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL)",
+                scopes_json, expires_at, refresh_expires_at, last_used_at, created_at, revoked_at,
+                family_id, rotated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL, ?11, NULL)",
             params![
                 new_id,
                 client_id,
@@ -2481,6 +2697,7 @@ impl Store {
                 fmt_ts(expires_at),
                 fmt_ts(refresh_expires_at),
                 now_str,
+                effective_family,
             ],
         )?;
         tx.commit()?;
@@ -2545,26 +2762,35 @@ impl Store {
 }
 
 fn is_safe_oauth_redirect_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+    // Reject empty, oversized, padded, whitespace, or control-character URIs up front.
+    if uri.is_empty()
+        || uri.len() > 512
+        || uri.trim() != uri
+        || uri
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
         return false;
     }
-    if trimmed.starts_with("https://") {
-        return true;
+    let Ok(parsed) = Url::parse(uri) else {
+        return false;
+    };
+    // OAuth 2.1 §2.3.1 forbids fragments and userinfo in redirect URIs.
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return false;
     }
-    for prefix in [
-        "http://localhost:",
-        "http://localhost/",
-        "http://127.0.0.1:",
-        "http://127.0.0.1/",
-        "http://[::1]:",
-        "http://[::1]/",
-    ] {
-        if trimmed.starts_with(prefix) {
-            return true;
-        }
+    let Some(host) = parsed.host() else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match host {
+            Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+            Host::Ipv4(ip) => ip == Ipv4Addr::LOCALHOST,
+            Host::Ipv6(ip) => ip == Ipv6Addr::LOCALHOST,
+        },
+        _ => false,
     }
-    false
 }
 
 // -----------------------------------------------------------------------------

@@ -7,8 +7,8 @@ pub mod store;
 
 pub use auth::{
     CreatedOAuthToken, CreatedSession, CreatedToken, OAuthAuthCode, OAuthClient, OAuthTokenRecord,
-    OidcSession, PendingOidcAuth, compute_content_hash, constant_time_eq_hex, generate_friendly_id,
-    generate_secret_token, sha256_hex,
+    OidcSession, PendingOAuthConsent, PendingOidcAuth, compute_content_hash, constant_time_eq_hex,
+    generate_friendly_id, generate_secret_token, sha256_hex,
 };
 pub use error::StoreError;
 pub use migrations::CURRENT_SCHEMA_VERSION;

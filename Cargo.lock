@@ -2912,6 +2912,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "vellum-core",
  "vellum-render",
@@ -2933,6 +2934,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "thiserror",
+ "url",
  "uuid",
  "vellum-core",
 ]

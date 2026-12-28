@@ -245,6 +245,13 @@ fn parse_query_params(location: &str) -> HashMap<String, String> {
         .collect()
 }
 
+fn extract_csrf(html: &str) -> String {
+    let needle = r#"name="_csrf" value=""#;
+    let start = html.find(needle).expect("missing _csrf hidden input") + needle.len();
+    let end = html[start..].find('"').unwrap();
+    html[start..start + end].to_owned()
+}
+
 #[tokio::test]
 async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
     let (issuer, idp, idp_handle) = spawn_mock_idp().await;
@@ -350,13 +357,15 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
     let html = dash.text().await.unwrap();
     assert!(html.contains("Alex Admin"));
     assert!(!html.contains("VELLUM_AUTH_MODE=none"));
+    let csrf_tok = extract_csrf(&html);
 
-    // Cross-site POST blocked with 403
+    // Cross-site, same-site subdomain, and missing-CSRF POSTs all blocked with 403
     let csrf = client
         .post(format!("{}/ui/alerts", srv.base_url))
         .header("cookie", &cookie_pair)
         .header("sec-fetch-site", "cross-site")
         .form(&[
+            ("_csrf", csrf_tok.as_str()),
             ("key", "x"),
             ("title", "x"),
             ("message", "x"),
@@ -367,10 +376,50 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
         .unwrap();
     assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
 
-    // 6. Logout revokes session -> GET / redirects back to /auth/login
+    let same_site_csrf = client
+        .post(format!("{}/ui/alerts", srv.base_url))
+        .header("cookie", &cookie_pair)
+        .header("sec-fetch-site", "same-site")
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("key", "x"),
+            ("title", "x"),
+            ("message", "x"),
+            ("severity", "warn"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_site_csrf.status(), StatusCode::FORBIDDEN);
+
+    let missing_csrf = client
+        .post(format!("{}/ui/alerts", srv.base_url))
+        .header("cookie", &cookie_pair)
+        .form(&[
+            ("key", "x"),
+            ("title", "x"),
+            ("message", "x"),
+            ("severity", "warn"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 6. Logout without CSRF rejected; logout with valid CSRF revokes session -> GET / redirects
+    let bad_out = client
+        .post(format!("{}/auth/logout", srv.base_url))
+        .header("cookie", &cookie_pair)
+        .form(&[("_csrf", "wrong")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_out.status(), StatusCode::FORBIDDEN);
+
     let out = client
         .post(format!("{}/auth/logout", srv.base_url))
         .header("cookie", &cookie_pair)
+        .form(&[("_csrf", csrf_tok.as_str())])
         .send()
         .await
         .unwrap();
@@ -471,11 +520,13 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
     assert!(overview.contains("VELLUM_AUTH_MODE=none"));
     assert!(overview.contains("Homelab Command Center"));
     assert!(overview.contains("Local Weather"));
+    let csrf_tok = extract_csrf(&overview);
 
     // Pin alert & clear alert through UI forms
     let pinned = client
         .post(format!("{}/ui/alerts", srv.base_url))
         .form(&[
+            ("_csrf", csrf_tok.as_str()),
             ("key", "ui:test"),
             ("title", "UI Test Alert"),
             ("message", "Checking banner"),
@@ -491,6 +542,7 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
 
     let cleared = client
         .post(format!("{}/ui/alerts/ui%3Atest/clear", srv.base_url))
+        .form(&[("_csrf", csrf_tok.as_str())])
         .send()
         .await
         .unwrap()
@@ -503,6 +555,7 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
     let dev_html = client
         .post(format!("{}/ui/devices", srv.base_url))
         .form(&[
+            ("_csrf", csrf_tok.as_str()),
             ("name", "Studio OG"),
             ("mac", "AA:BB:CC:DD:EE:42"),
             ("width", "800"),
@@ -518,10 +571,63 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
     assert!(dev_html.contains("Studio OG"));
     assert!(dev_html.contains("Device API key"));
 
+    // Saving playlist in UI MUST preserve MCP-configured days_mask (e.g. weekdays = 31)
+    let dev = srv.state.store.list_devices().unwrap().pop().unwrap();
+    let weather_screen = srv
+        .state
+        .store
+        .get_screen_by_slug("weather")
+        .unwrap()
+        .unwrap();
+    srv.state
+        .store
+        .set_playlist(
+            &dev.id,
+            vellum_store::SetPlaylistInput {
+                items: vec![vellum_store::SetPlaylistItemInput {
+                    screen_id: weather_screen.id.clone(),
+                    enabled: true,
+                    start_hour: Some(8),
+                    end_hour: Some(18),
+                    days_mask: 0b001_1111, // Mon-Fri
+                }],
+                quiet_window: None,
+                quiet_refresh_secs: None,
+                default_refresh_secs: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+    let enabled_key = format!("enabled_{}", weather_screen.id);
+    let pos_key = format!("pos_{}", weather_screen.id);
+    let start_key = format!("start_{}", weather_screen.id);
+    let end_key = format!("end_{}", weather_screen.id);
+    let _ = client
+        .post(format!("{}/ui/devices/{}/playlist", srv.base_url, dev.id))
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            (enabled_key.as_str(), "1"),
+            (pos_key.as_str(), "0"),
+            (start_key.as_str(), "8"),
+            (end_key.as_str(), "18"),
+            ("default_refresh_secs", "900"),
+            ("quiet_refresh_secs", "3600"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let pl_after = srv.state.store.get_playlist(&dev.id).unwrap();
+    assert_eq!(pl_after.items[0].days_mask, 0b001_1111);
+
     // Create & revoke MCP token
     let tok_html = client
         .post(format!("{}/ui/tokens", srv.base_url))
-        .form(&[("name", "my-agent"), ("scope", "mcp"), ("screen_slug", "")])
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("name", "my-agent"),
+            ("scope", "mcp"),
+            ("screen_slug", ""),
+        ])
         .send()
         .await
         .unwrap()
@@ -536,6 +642,7 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
             "{}/ui/tokens/{}/revoke",
             srv.base_url, tokens[0].id
         ))
+        .form(&[("_csrf", csrf_tok.as_str())])
         .send()
         .await
         .unwrap()
@@ -571,6 +678,7 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
             "{}/ui/screens/homelab-command/rollback/1",
             srv.base_url
         ))
+        .form(&[("_csrf", csrf_tok.as_str())])
         .send()
         .await
         .unwrap()

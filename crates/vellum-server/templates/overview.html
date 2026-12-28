@@ -17,6 +17,7 @@
     <details>
       <summary data-testid="toggle-pin-alert">+ Pin Alert</summary>
       <form method="post" action="/ui/alerts" class="form-grid" style="margin-top:12px" data-testid="form-pin-alert">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <label>Key
           <input type="text" name="key" placeholder="manual:notice" required data-testid="input-alert-key">
         </label>
@@ -52,6 +53,7 @@
         <div style="margin-top:4px">{{ alert.message }}</div>
       </div>
       <form method="post" action="/ui/alerts/{{ alert.key_encoded }}/clear" style="margin:0">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <button type="submit" data-testid="btn-clear-alert-{{ alert.key }}">Clear Alert</button>
       </form>
     </div>
@@ -80,9 +82,11 @@
       <div class="actions">
         <a class="btn primary" href="/ui/screens/{{ s.slug }}" data-testid="link-screen-{{ s.slug }}">Inspect &amp; Revisions</a>
         <form method="post" action="/ui/screens/{{ s.slug }}/render" style="margin:0">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
           <button type="submit" data-testid="btn-render-{{ s.slug }}">Render</button>
         </form>
         <form method="post" action="/ui/screens/{{ s.slug }}/delete" style="margin:0">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
           <button type="submit" class="danger" data-testid="btn-delete-{{ s.slug }}">Delete</button>
         </form>
       </div>

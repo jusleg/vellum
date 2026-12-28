@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -43,8 +47,29 @@ pub fn app_router(state: Arc<AppState>) -> Router {
         .merge(oauth_router())
         .merge(oidc_router())
         .merge(ui_router())
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("same-origin"));
+    headers.entry(CONTENT_SECURITY_POLICY).or_insert_with(|| {
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+        )
+    });
+    resp
 }
 
 async fn handle_health() -> impl IntoResponse {
@@ -115,8 +140,9 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     };
 
     let now = Utc::now();
-    let battery_voltage =
-        header_str(&headers, "Battery-Voltage").and_then(|v| v.parse::<f64>().ok());
+    let battery_voltage = header_str(&headers, "Battery-Voltage")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
     let rssi = header_str(&headers, "RSSI").and_then(|v| v.parse::<i32>().ok());
     let fw_version = header_str(&headers, "FW-Version").map(str::to_owned);
     let req_width = header_str(&headers, "Width").and_then(|v| v.parse::<u32>().ok());
