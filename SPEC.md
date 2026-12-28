@@ -24,19 +24,20 @@ This document is the source of truth for Vellum's architecture, wire protocols, 
 vellum/
 ├── Cargo.toml                  Workspace manifest (edition = "2024", resolver = "2")
 ├── crates/
-│   ├── vellum-core/            Zero I/O domain types, DSL AST, validation, TRMNL DTOs
+│   ├── vellum-core/            Zero I/O domain types, pure Smart Scheduler & state transitions, DSL AST, TRMNL DTOs
 │   ├── vellum-render/          DSL->SVG compiler, SVG sanitizer, resvg + dithering + PNG
-│   ├── vellum-store/           SQLite (rusqlite bundled), migrations, repos, revisions
-│   └── vellum-server/          Axum router, TRMNL API, webhooks, OIDC, /mcp, /metrics, UI
-├── web/                        Lightweight embedded Admin UI assets (HTML/CSS/JS)
-└── deploy/                     Dockerfile, compose.example.yaml, grafana-dashboard.json
+│   ├── vellum-store/           SQLite (rusqlite bundled), migrations, repos, revisions, BEGIN IMMEDIATE txns
+│   └── vellum-server/          Axum router, TRMNL API, webhooks, OIDC, /mcp, /metrics, askama SSR templates (`templates/`, planned Phase 3)
+├── web/                        Static CSS/HTMX/JS assets embedded via `rust-embed` (planned Phase 3)
+├── deploy/                     Dockerfile, compose.example.yaml, proxmox-lxc.sh, grafana-dashboard.json (planned Phase 4)
+└── skills/vellum/              Standalone user-installable agent skill for deployment & MCP usage (planned Phase 4)
 ```
 
 ### Crate Dependency DAG (strictly acyclic)
-- `vellum-core` → `serde`, `serde_json`, `chrono`, `thiserror`, `uuid`
-- `vellum-render` → `vellum-core`, `resvg`, `tiny-skia`, `usvg`, `fontdb`, `image`, `png`, `roxmltree`
-- `vellum-store` → `vellum-core`, `rusqlite` (`bundled`), `sha2`, `subtle`, `rand`
-- `vellum-server` → `vellum-core`, `vellum-render`, `vellum-store`, `axum`, `tokio`, `reqwest`, `tower-http`, `tracing`, `prometheus-client`, `rust-embed`
+- `vellum-core` → `serde`, `serde_json`, `chrono`, `thiserror`, `uuid` (pure decision functions take generic `T: chrono::TimeZone` — zero I/O)
+- `vellum-render` → `vellum-core`, `resvg` (re-exports `resvg::usvg` & `resvg::usvg::fontdb`), `tiny-skia`, `image`, `png`, `roxmltree`
+- `vellum-store` → `vellum-core`, `rusqlite` (`bundled`), `chrono-tz`, `sha2`, `subtle`, `rand`
+- `vellum-server` → `vellum-core`, `vellum-render`, `vellum-store`, `axum`, `tokio`, `reqwest`, `tower-http`, `tracing`, `prometheus-client`, `rust-embed` (+ `askama` added in Phase 3)
 
 ---
 
@@ -52,19 +53,19 @@ Vellum implements the standard TRMNL BYOS device endpoints:
     "status": 200,
     "api_key": "<device_access_token>",
     "friendly_id": "<6-char-id>",
-    "image_url": "<base_url>/screens/<hash>.png",
+    "image_url": "<VELLUM_DEVICE_BASE_URL>/screens/<hash>.png",
     "message": "Welcome to Vellum"
   }
   ```
 
 ### `GET /api/display`
-- **Headers (all optional except auth):**
-  - `ID`: Device MAC address
-  - `Access-Token`: Device API key (verified against `devices.api_key_hash` in constant time)
-  - `Battery-Voltage`: float volts (e.g. `4.12`)
-  - `RSSI`: int dBm (e.g. `-54`)
-  - `FW-Version`: string (e.g. `1.8.22`)
-  - `Refresh-Rate`: int seconds
+- **Headers:**
+  - `Access-Token` (**required**): Device API key; authenticates the device by constant-time comparison of `SHA-256(Access-Token)` against `devices.api_key_hash`.
+  - `ID` (optional): Device MAC address; if present, MUST match the authenticated device's stored MAC (mismatch returns `401 Unauthorized`).
+  - `Battery-Voltage`: optional float volts (e.g. `4.12`)
+  - `RSSI`: optional int dBm (e.g. `-54`)
+  - `FW-Version`: optional string (e.g. `1.8.22`)
+  - `Refresh-Rate`: optional int seconds
   - `Width` / `Height`: optional display dimensions (default `800` × `480`)
 - **Side effects:**
   1. Records telemetry sample (`battery_voltage`, `rssi`, `fw_version`, `seen_at`) in `device_telemetry` and updates Prometheus gauges/counters.
@@ -90,7 +91,7 @@ Vellum implements the standard TRMNL BYOS device endpoints:
 - **Behavior:** Stores latest log entries in SQLite (`device_logs`, ring-buffered per device) and logs structured summary via `tracing::info!`. Returns `204 No Content`.
 
 ### `GET /screens/:filename`
-- Serves cached `800×480` 1-bit or 2-bit grayscale PNGs with `Content-Type: image/png` and immutable `Cache-Control: public, max-age=31536000, immutable`.
+- Serves cached grayscale PNGs rendered to the requesting device's `(width, height, bit_depth)` (default `800×480` 1-bit for TRMNL OG) with `Content-Type: image/png` and immutable `Cache-Control: public, max-age=31536000, immutable`.
 - Filenames validated strictly as `^[a-f0-9]{16,64}\.png$` (no path traversal).
 
 ---
@@ -144,18 +145,18 @@ Supported block primitives:
 - `weather_hero` (built-in vector glyph `sun|moon|partly|cloud|fog|rain|snow|storm`, hero temp, feels/H/L, 2×2 telemetry grid)
 
 ### Mode 2: Sanitized Raw SVG Passthrough (`kind: "svg"`)
-- Accepts an `800×480` SVG string.
+- Accepts an SVG string (authored with `viewBox` for resolution independence; scaled cleanly to the target device `(width, height)` canvas).
 - Strict XML sanitizer (`roxmltree` allowlist) removes disallowed tags (`script`, `foreignObject`, `iframe`, `object`, `embed`, `audio`, `video`, `style` external imports) and disallowed attributes (`on*`, external `http(s):`/`file:` URLs).
-- Rasterized via `resvg` + `tiny-skia` → quantized/dithered to 1-bit or 2-bit grayscale PNG.
+- Rasterized via `resvg` + `tiny-skia` → quantized/dithered to 1-bit or 2-bit grayscale PNG at the target `(width, height)`.
 
 ### Mode 3: Raster Image Passthrough (`kind: "image"`)
 - Accepts base64 or raw PNG/JPEG/WebP bytes (max `2 MiB`).
-- Scales with Lanczos3 (cover/contain), converts to luminance, applies selected dithering algorithm:
+- Scales with Lanczos3 (cover/contain) to the target device `(width, height)`, converts to luminance, applies selected dithering algorithm:
   - `atkinson` (default for art/photos — crisp high-contrast e-ink aesthetic)
   - `floyd_steinberg` (smooth tonal gradients)
   - `ordered` (Bayer 4×4 matrix)
   - `threshold` (crisp monochrome diagrams/text)
-- Encodes to standard `800×480` 1-bit (`BitDepth::One`) or 2-bit (`BitDepth::Two`) grayscale PNG.
+- Encodes to 1-bit (`BitDepth::One`) or 2-bit (`BitDepth::Two`) grayscale PNG matching the target `(width, height, bit_depth)`.
 
 ### Built-in Screen Presets (v1)
 1. **`homelab-command`** (webhook-fed JSON → DSL)
@@ -168,34 +169,42 @@ Supported block primitives:
 ## 5. SQLite Data Model (`vellum-store`)
 
 Tables (versioned SQL migrations run automatically at startup):
-- `devices`: `id`, `mac` (unique), `name`, `friendly_id`, `api_key_hash`, `width`, `height`, `bit_depth`, `default_refresh_secs`, `quiet_start_hour`, `quiet_end_hour`, `quiet_refresh_secs`, `last_seen_at`, `created_at`
+- `devices`: `id`, `mac` (unique), `name`, `friendly_id`, `api_key_hash`, `width`, `height`, `bit_depth`, `timezone` (nullable IANA string; falls back to `VELLUM_TIMEZONE`, default `UTC`), `default_refresh_secs`, `quiet_start_hour`, `quiet_end_hour`, `quiet_refresh_secs`, `last_seen_at`, `created_at`
 - `device_telemetry`: `id`, `device_id`, `battery_voltage`, `rssi`, `fw_version`, `screen_id`, `recorded_at`
 - `device_logs`: `id`, `device_id`, `payload_json`, `recorded_at`
-- `screens`: `id`, `slug` (unique), `title`, `kind` (`dsl|svg|image|preset`), `preset_name`, `definition_json`, `data_json`, `dither`, `bit_depth`, `current_revision`, `rendered_hash`, `rendered_at`, `updated_at`
-- `screen_revisions`: `id`, `screen_id`, `revision`, `definition_json`, `data_json`, `author` (`ui|mcp|webhook|system`), `note`, `created_at`
+- `screens`: `id`, `slug` (unique), `title`, `kind` (`dsl|svg|image|preset`), `preset_name`, `definition_json`, `data_json`, `auto_alert` (boolean, default `false`), `dither`, `bit_depth`, `current_revision`, `content_hash` (SHA-256 of canonical definition+data+dither), `rendered_hash` (default `800×480` preview PNG hash), `rendered_at`, `updated_at`
+- `screen_renders`: `id`, `screen_id`, `content_hash`, `width`, `height`, `bit_depth`, `png_hash`, `rendered_at` — unique on `(screen_id, content_hash, width, height, bit_depth)` so multi-resolution device PNGs are cached cleanly alongside the default preview
+- `screen_revisions`: `id`, `screen_id`, `revision`, `definition_json`, `data_json`, `author` (`ui|mcp|system`), `note`, `created_at`
 - `playlists`: `id`, `device_id`, `name`, `cursor_index`, `updated_at`
-- `playlist_items`: `id`, `playlist_id`, `screen_id`, `position`, `enabled`, `start_hour` (nullable), `end_hour` (nullable), `days_mask` (bitmask Mon–Sun)
+- `playlist_items`: `id`, `playlist_id`, `screen_id`, `position`, `enabled`, `start_hour` (nullable), `end_hour` (nullable), `days_mask` (7-bit mask: `Mon = 1 << 0` .. `Sun = 1 << 6`, `0x7F` = every day, default `127`)
 - `alert_pins`: `id`, `device_id` (nullable = all devices), `key` (unique), `title`, `message`, `severity` (`warn|critical`), `screen_id` (nullable — uses built-in alert screen if null), `expires_at`, `created_at`, `cleared_at`
 - `tokens`: `id`, `name`, `scope` (`mcp|webhook|admin`), `screen_slug` (nullable, required for `webhook` scope), `token_hash` (SHA-256), `last_used_at`, `created_at`, `revoked_at`
-- `oidc_sessions`: `id`, `subject`, `email`, `name`, `groups_json`, `expires_at`, `created_at`
+- `oidc_pending_auth`: `state_hash` (primary key, SHA-256), `nonce`, `pkce_verifier`, `redirect_to`, `expires_at`, `created_at` (single-use; deleted atomically on callback)
+- `oidc_sessions`: `id`, `token_hash` (unique SHA-256 of cookie token), `subject`, `email`, `name`, `groups_json`, `expires_at`, `created_at`
 
 ---
 
 ## 6. Smart Scheduler Algorithm
 
-On `GET /api/display` for device `D` at local wall-clock time `T`:
-1. **Alert override check:** Query active, unexpired `alert_pins` (`cleared_at IS NULL AND (expires_at IS NULL OR expires_at > T)`) matching `D` or global (`device_id IS NULL`), ordered deterministically by: `severity DESC` (`critical` > `warn`), `device_id IS NOT NULL DESC` (device-specific beats global on tie), `created_at DESC`, `id DESC`.
+Pure decision logic lives in `vellum-core` (taking explicit `now: DateTime<T>` where `T: chrono::TimeZone` — resolved in `vellum-store`/`vellum-server` from `device.timezone`, falling back to `VELLUM_TIMEZONE`, default `UTC`); `vellum-store` wraps state read + cursor update in a single SQLite `BEGIN IMMEDIATE` transaction.
+
+On `GET /api/display` for device `D` at resolved local wall-clock time `T`:
+1. **Telemetry & critical-battery pin maintenance (before scheduling):** Record `device_telemetry` and update Prometheus gauges. If `Battery-Voltage` is present:
+   - Below `VELLUM_CRITICAL_BATTERY_VOLTS` (default `3.30`): upsert device-scoped `warn` alert pin `key = "battery:<device_id>"` (`expires_at = T + 24h`).
+   - At or above `VELLUM_CRITICAL_BATTERY_VOLTS + 0.15` (hysteresis recovery, default `3.45`): clear `key = "battery:<device_id>"` if active.
+   - In the intermediate hysteresis band `[VELLUM_CRITICAL_BATTERY_VOLTS, VELLUM_CRITICAL_BATTERY_VOLTS + 0.15)`: do not create a new battery pin, and preserve any already-active `battery:<device_id>` pin unchanged until voltage reaches the recovery threshold or the pin expires.
+2. **Alert override check:** Query active, unexpired `alert_pins` (`cleared_at IS NULL AND (expires_at IS NULL OR expires_at > T)`) matching `D` or global (`device_id IS NULL`), ordered deterministically by **numeric severity rank** (`CASE severity WHEN 'critical' THEN 2 WHEN 'warn' THEN 1 ELSE 0 END DESC` — never textual `severity DESC`, since `'warn' > 'critical'` alphabetically), then `device_id IS NOT NULL DESC` (device-specific beats global on tie), then `created_at DESC`, then `id DESC`.
    - If found: render/return the alert screen immediately, **do not advance `playlist.cursor_index`**, and set `refresh_rate = min(device.default_refresh_secs, 300)` (check back every 5m while an outage is active).
-2. **Low-battery guard:** If `Battery-Voltage` header is present and `< VELLUM_LOW_BATTERY_VOLTS` (default `3.45`), optionally surface a subtle low-battery badge or raise a `warn` alert pin.
-3. **Time-window playlist filtering:** Load enabled `playlist_items` for `D` whose `days_mask` includes `T.weekday()` and whose `[start_hour, end_hour)` window includes `T.hour()`:
+3. **Time-window playlist filtering:** Load enabled `playlist_items` for `D` ordered deterministically by `position ASC, id ASC`, and keep items whose `days_mask` includes `T.weekday()` and whose `[start_hour, end_hour)` window includes `T.hour()`:
    - `start_hour IS NULL AND end_hour IS NULL` → always eligible.
+   - `start_hour IS NULL XOR end_hour IS NULL` (single-null window) → rejected at write validation; treated as inactive defensively on read.
    - `start_hour < end_hour` → active iff `hour >= start_hour && hour < end_hour`.
    - `start_hour > end_hour` (midnight wrap, e.g. `22..06`) → active iff `hour >= start_hour || hour < end_hour`.
    - `start_hour == end_hour` → inactive (zero-width window).
-   - Fallback to all enabled items if no time-windowed item matches.
-   - **Empty / zero-enabled playlist:** Return a deterministic built-in fallback screen (`kind = system`) without advancing `cursor_index` or erroring.
-4. **Atomic round-robin advance:** Inside a single SQLite `BEGIN IMMEDIATE` transaction, pick item at `cursor_index % eligible.len()` and persist `(cursor_index + 1) % eligible.len()` so concurrent wakes never double-serve or corrupt the cursor.
-5. **Quiet-hours adaptive refresh:** Apply the same `[quiet_start_hour, quiet_end_hour)` wrap-around rule (`NULL` disables quiet hours). If active, return `quiet_refresh_secs` (e.g. `3600`); otherwise `default_refresh_secs` (e.g. `900`).
+   - Fallback to all enabled items (ordered `position ASC, id ASC`) if no time-windowed item matches.
+   - **Empty / zero-enabled playlist:** Return an ephemeral built-in fallback screen rendered in memory (not stored as a `screens` DB row) without advancing `cursor_index` or erroring.
+4. **Atomic round-robin advance:** Inside the `BEGIN IMMEDIATE` transaction, pick item at `cursor_index % eligible.len()` and persist `(cursor_index + 1) % eligible.len()` so concurrent wakes never double-serve or corrupt the cursor.
+5. **Quiet-hours adaptive refresh:** Apply the same `[quiet_start_hour, quiet_end_hour)` wrap-around rule (`NULL`/`NULL` disables quiet hours; single-null rejected at write validation and treated as disabled). If active, return `quiet_refresh_secs` (e.g. `3600`); otherwise `default_refresh_secs` (e.g. `900`).
 6. **Unconditional firmware safety (`INV-FW-01`):** Every code path MUST emit `"update_firmware": false` and `"reset_firmware": false`.
 
 ---
@@ -203,9 +212,9 @@ On `GET /api/display` for device `D` at local wall-clock time `T`:
 ## 7. Scoped Webhooks (`POST /api/webhooks/:slug`)
 
 - **Auth:** `Authorization: Bearer <token>` matching a non-revoked `tokens` row with `scope = 'webhook'` AND `screen_slug = :slug`.
-- **Body:** Arbitrary JSON payload (max `128 KiB`) stored in `screens.data_json`.
-- **Auto-alert hook (optional):** If payload includes `"down_count": N` with `N > 0` and screen has `auto_alert: true`, automatically upserts an `alert_pin` (`key = "webhook:<slug>"`); when `down_count == 0`, clears it automatically!
-- **Render:** Immediately re-renders the screen synchronously (`< 25 ms` local `--release` target), saves new content-addressed PNG, updates `screens.rendered_hash`.
+- **Body:** Arbitrary JSON payload (max `128 KiB`) stored in `screens.data_json` in place (high-frequency webhook data updates do **not** append `screen_revisions` rows, preventing unbounded history growth; manual/UI/MCP mutations and `vellum_push_data` still append revisions).
+- **Auto-alert hook (optional):** If payload includes `"down_count": N` with `N > 0` and `screens.auto_alert == true`, automatically upserts an `alert_pin` (`key = "webhook:<slug>"`); when `down_count == 0`, clears **only** `key = "webhook:<slug>"` (`INV-WH-01`).
+- **Render:** Immediately updates `screens.content_hash`, synchronously renders the default preview PNG (`< 25 ms` local `--release` target), updates `screens.rendered_hash` and `screen_renders` cache, and serves device-specific resolutions lazily on next `/api/display` wake.
 - **Response:** `200 OK` with `{ "slug": "...", "rendered_hash": "...", "render_ms": 12 }`.
 
 ---
@@ -213,7 +222,7 @@ On `GET /api/display` for device `D` at local wall-clock time `T`:
 ## 8. Built-In MCP Server (`POST /mcp`)
 
 - **Transport:** MCP Streamable HTTP (`JSON-RPC 2.0`), authenticated via `Authorization: Bearer <token>` with `scope = 'mcp'`.
-- **Safety:** All mutating tools support dry-run preview or record a `screen_revisions` snapshot for instant undo via `rollback_screen`.
+- **Safety:** All mutating tools support dry-run preview or record a `screen_revisions` snapshot for instant undo via `vellum_rollback_screen`.
 
 | Tool | Read/Write | Description |
 | --- | --- | --- |
@@ -236,19 +245,30 @@ On `GET /api/display` for device `D` at local wall-clock time `T`:
 
 - **Auth (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ALLOWED_GROUPS`):**
   - Discovers `.well-known/openid-configuration` at startup/on-demand.
-  - Authorization Code flow with **PKCE `S256`**, `state`, and `nonce`.
+  - Callback URI is `<VELLUM_PUBLIC_BASE_URL>/auth/callback` (whereas `VELLUM_DEVICE_BASE_URL`, falling back to `VELLUM_PUBLIC_BASE_URL`, is used for device-facing `image_url` responses in `/api/setup` and `/api/display`).
+  - Authorization Code flow with **PKCE `S256`**, `state`, and `nonce` persisted in `oidc_pending_auth` (single-use).
   - Validates ID token / userinfo, enforces `OIDC_ALLOWED_GROUPS` (comma-separated, e.g. `admins`) if non-empty.
-  - Issues `HttpOnly; Secure; SameSite=Lax` session cookie backed by `oidc_sessions`.
+  - Issues an opaque CSPRNG `HttpOnly; Secure; SameSite=Lax` session cookie stored SHA-256 hashed in `oidc_sessions.token_hash`.
   - When `VELLUM_AUTH_MODE=none` (dev only), bypasses OIDC with a prominent banner.
-- **Admin UI (`/`):**
-  - Embedded in the binary (`web/`), zero heavy JS build pipeline required (clean vanilla HTML/CSS/JS or Alpine/HTMX-style minimal SPA).
-  - Views: Live `800×480` e-ink preview gallery, Playlist & Schedule editor, Active Alerts banner + clear button, Device Health (battery voltage & RSSI sparklines), Webhook & MCP Token manager, Screen Revision history with 1-click rollback.
+- **Admin UI (`/` — planned Phase 3):**
+  - Pure-Rust server-rendered HTML (`askama` compile-time-checked templates in `crates/vellum-server/templates/`) + static CSS/HTMX/JS assets in `web/` embedded via `rust-embed`, with zero Node.js build toolchain.
+  - Focused on operations & inspection (day-to-day screen authoring lives in `/mcp`): Live e-ink preview gallery, delete/enable/reorder playlist & time-window settings, Active Alerts banner + clear button, Device Health (battery voltage & RSSI sparklines), Webhook & MCP Token manager, and Screen Revision history with 1-click rollback.
+
+---
+
+## 9a. Installable End-User Agent Skill (`skills/vellum/`, planned Phase 4)
+
+In Phase 4, Vellum will ship a standalone, self-contained, user-installable skill at `skills/vellum/SKILL.md` (with progressive-disclosure guides under `skills/vellum/references/`, separate from contributor skills in `.agents/skills/`) so end users can install just that directory into their own AI agent (e.g. `~/.agents/skills/vellum`) without cloning the repo or pulling in contributor verification rules. It will cover:
+- Deploying Vellum via Docker Compose or a single-command Proxmox LXC script (using bundled snippets or versioned release URLs rather than repo-relative `deploy/` paths),
+- Configuring generic OIDC (PKCE `S256` + group allowlist) and reverse-proxy TLS,
+- Pairing TRMNL devices (`/api/setup`, `/api/display`) and verifying firmware safety (`INV-FW-01`),
+- Connecting an agent to `POST /mcp` to author, dry-run preview, push, schedule, and roll back e-ink screens and scoped webhooks.
 
 ---
 
 ## 10. Prometheus Metrics (`/metrics`)
 
-Exposed at `GET /metrics` (bindable on a dedicated internal port `VELLUM_METRICS_PORT` or gated by token/IP):
+Exposed exclusively on a dedicated internal Axum listener bound to `VELLUM_METRICS_BIND_ADDR` (default `127.0.0.1:9102`; never served on the main `VELLUM_BIND_ADDR` listener):
 - `vellum_device_battery_volts{device,mac}` (gauge)
 - `vellum_device_rssi_dbm{device,mac}` (gauge)
 - `vellum_device_last_seen_timestamp_seconds{device,mac}` (gauge)

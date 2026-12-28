@@ -10,8 +10,9 @@ stateDiagram-v2
 
     state Active {
         [*] --> Current
-        Current --> Current : Update definition/data -> append rev N+1, re-render PNG [INV-REV-01]
-        Current --> Current : Rollback to rev K -> append rev N+1 copying rev K, re-render PNG [INV-REV-01]
+        Current --> Current : UI/MCP definition or vellum_push_data -> append rev N+1, re-render [INV-REV-01]
+        Current --> Current : Scoped webhook data push -> update data_json in place (no revision row) [INV-REV-01]
+        Current --> Current : Rollback to rev K -> append rev N+1 copying rev K, re-render [INV-REV-01]
     }
 
     Active --> DeleteRejected : Delete requested & sole enabled playlist item & force=false [INV-REV-02]

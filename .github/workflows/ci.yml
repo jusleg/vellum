@@ -47,37 +47,56 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check for Scheduler.tla
+        with:
+          fetch-depth: 0
+      - name: Check whether Scheduler.tla exists and scheduler/TLA files changed
         id: spec
         run: |
-          if [ -f specs/tla/Scheduler.tla ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          if [ ! -f specs/tla/Scheduler.tla ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No specs/tla/Scheduler.tla yet — skipping TLC."
+            exit 0
           fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
+            if echo "$CHANGED" | grep -qE '^(specs/tla/|crates/vellum-core/|crates/vellum-store/|docs/state/scheduler\.md)'; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "No scheduler or TLA+ files changed in this PR — skipping TLC."
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Setup pinned Java 21 (Temurin)
+        if: steps.spec.outputs.run == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
       - name: Cache tla2tools.jar
-        if: steps.spec.outputs.exists == 'true'
+        if: steps.spec.outputs.run == 'true'
         uses: actions/cache@v4
         with:
           path: .artifacts/tla2tools.jar
           key: tla2tools-v1.8.0
       - name: Download pinned tla2tools.jar (v1.8.0)
-        if: steps.spec.outputs.exists == 'true'
+        if: steps.spec.outputs.run == 'true'
         run: |
           if [ ! -f .artifacts/tla2tools.jar ]; then
             mkdir -p .artifacts
             curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" -o .artifacts/tla2tools.jar
           fi
       - name: Run TLC on Scheduler.tla
-        if: steps.spec.outputs.exists == 'true'
+        if: steps.spec.outputs.run == 'true'
         run: |
           java -XX:+UseParallelGC -cp .artifacts/tla2tools.jar tlc2.TLC \
             -workers auto \
             -metadir .artifacts/tla-states \
             -config specs/tla/Scheduler.cfg \
             specs/tla/Scheduler.tla
-      - name: Upload TLC state/counterexample on failure
-        if: failure() && steps.spec.outputs.exists == 'true'
+      - name: Upload TLC counterexample on failure
+        if: failure() && steps.spec.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: tla-counterexample

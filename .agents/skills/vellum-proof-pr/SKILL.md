@@ -9,33 +9,32 @@ description: >-
 
 # Vellum Approve-from-Proof PR Contract
 
-Every Vellum PR proves its behavioral claims with fast, executable evidence proportional to what changed. Follow `docs/verification.md` as the single source of truth.
+Every Vellum PR proves its behavioral claims with fast, executable evidence proportional to what changed. Follow `docs/verification.md` as the single authoritative contract.
 
 ## Workflow
 
-1. **Check the diff against the trigger matrix** (`docs/verification.md` §1):
-   - Always run `just check` (`fmt`, `clippy -D warnings`, `cargo test --workspace`) for any Rust change.
-   - Touching `vellum-core` or `vellum-store` state/persistence? Invoke `vellum-state-verify`.
-   - Touching `vellum-render` (DSL, SVG sanitizer, fonts, dithering, presets)? Invoke `vellum-eink-verify`.
-   - Touching `vellum-server` handlers (TRMNL API, webhooks, OIDC, MCP)? Verify integration tests cover happy path, `401`/`403` rejection, path-traversal rejection, and `INV-FW-01` (`update_firmware == false`, `reset_firmware == false`). Update `docs/flows/*.md` only if wire or auth flows changed.
-   - Touching `web/` (Phase 3+)? Run the isolated UI walkthrough recorder and attach annotated screenshots.
-   - Pure docs/chore/refactor? Run `just check` if code changed and mark inapplicable PR sections `N/A — <reason>`.
+1. **Check the diff against the trigger matrix (`docs/verification.md` §1):**
+   - Any Rust code change: run `just check`. (Docs/chore-only changes do not require `just check`.)
+   - `vellum-core` or `vellum-store` state/persistence changes: invoke `vellum-state-verify`.
+   - `vellum-render` changes (DSL, SVG sanitizer, fonts, dithering, presets): invoke `vellum-eink-verify`.
+   - `vellum-server` handler changes (TRMNL API, webhooks, OIDC, MCP): verify integration tests cover happy path, `401`/`403` auth rejection, path-traversal rejection, and `INV-FW-01` (`update_firmware == false`, `reset_firmware == false`). Update `docs/flows/*.md` only if wire/auth flows changed.
+   - `crates/vellum-server/templates/**` or `web/**` changes (planned Phase 3): run the isolated UI walkthrough recorder (plus local Pocket ID `.mp4` video for OIDC changes) and attach via `gh pr comment --attach`.
+   - Never report a skipped/unimplemented check as passed — write `skipped — not yet scaffolded (Phase N)` or `N/A — <reason>`.
 
 2. **Avoid proof theater:**
-   - Do **not** paste hand-waved Mermaid diagrams for refactors that did not change states or message flows.
+   - Do **not** paste Mermaid diagrams for pure refactors that did not change states or message flows.
    - When behavior *did* change, update the canonical diagram in `docs/state/*.md` or `docs/flows/*.md` and include the relevant excerpt in the PR body.
-   - Every row in the PR **Verification** table must link a concrete claim (with invariant IDs like `INV-FW-01`, `INV-SCHED-02` where applicable) to an actual command or artifact you ran. No row, no claim.
+   - Every row in the PR **Verification** table must link a concrete claim (referencing `INV-*` IDs where applicable) to an exact command or artifact you actually ran. No row, no claim.
 
-3. **Attach visual proof natively (never commit PR walkthroughs to `main`):**
-   - For changed golden PNGs or Phase 3 UI walkthroughs, generate local Markdown referencing relative PNG/MP4 files in `.artifacts/` (gitignored) and upload inline using `gh >= 2.99`:
+3. **Attach visual proof cleanly:**
+   - **Committed golden PNGs (`crates/vellum-render/tests/golden/`):** GitHub renders committed PNG changes inline automatically; optionally attach `target/eink-diff/<fixture>_diff.png` via `gh pr comment --attach`.
+   - **UI / OIDC walkthroughs (Phase 3+, NEVER commit to `main`):** Write relative links (`![Step 1](./step-01.png)`) in `.artifacts/walkthrough/walkthrough.md` and post a **new** comment (never `--edit-last`):
      ```bash
-     gh pr comment <PR> --edit-last --create-if-none \
-       --body-file .artifacts/proof.md \
-       --attach .artifacts/step-01.png \
-       --attach .artifacts/step-02.png
+     gh pr comment <PR> \
+       --body-file .artifacts/walkthrough/walkthrough.md \
+       --attach .artifacts/walkthrough/step-01.png \
+       --attach .artifacts/walkthrough/step-02.png
      ```
-   - `gh --attach` rewrites matching local image links in place to permanent GitHub-hosted attachments with zero Git history bloat.
 
 4. **Pre-submit hygiene:**
    - Confirm zero secrets, real IPs, MACs, or personal domains appear anywhere in diffs, fixtures, or screenshots.
-   - Keep `.github/PULL_REQUEST_TEMPLATE.md` sections concise and falsifiable.

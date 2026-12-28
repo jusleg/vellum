@@ -18,13 +18,13 @@ sequenceDiagram
         alt Unauthorized or wrong slug
             Srv-->>Hook: 401/403
         else Authorized
-            Srv->>Store: Update screens.data_json & append revision [INV-REV-01]
+            Srv->>Store: Update screens.data_json & content_hash in place (no revision row) [INV-REV-01]
             opt auto_alert enabled
                 Srv->>Store: Upsert or clear ONLY key="webhook:<slug>" alert pin [INV-WH-01]
             end
-            Srv->>Ren: Synchronously render PNG (bundled fonts, sanitized SVG) [INV-SEC-02]
+            Srv->>Ren: Synchronously render default preview PNG (bundled fonts, sanitized SVG) [INV-SEC-02]
             Ren-->>Srv: PNG bytes + SHA-256 + render_ms
-            Srv->>Store: Update rendered_hash & increment vellum_webhook_requests_total
+            Srv->>Store: Update rendered_hash, screen_renders cache & vellum_webhook_requests_total
             Srv-->>Hook: 200 OK { slug, rendered_hash, render_ms }
         end
     end

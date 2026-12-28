@@ -1,0 +1,16 @@
+.git
+.github
+.agents
+.artifacts
+.env
+.env.*
+target
+data
+docs
+specs
+skills
+tools
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

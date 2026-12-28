@@ -1,13 +1,13 @@
 # Vellum Roadmap & Swarm Plan
 
-## Swarm Parallel Tracks (Phase 1–3)
+## Parallel Implementation Tracks (Phase 1–4)
 
-The Cargo workspace is partitioned so multiple agents can work in parallel with minimal file overlap:
+The Cargo workspace is partitioned so contributors or parallel agents can work with minimal file overlap:
 
 - **Track A (`crates/vellum-core` + `crates/vellum-store`):**
-  - Finalize DSL AST, validation rules, TRMNL DTOs, and error types in `vellum-core`.
-  - Implement SQLite migrations, repositories, constant-time hashed token auth, screen revisions/undo, alert pins, telemetry storage, and Smart Scheduler logic in `vellum-store`.
-  - Full unit test suite against in-memory SQLite (`:memory:`).
+  - Finalize DSL AST, validation rules, TRMNL DTOs, error types, and **pure I/O-free Smart Scheduler & revision transition functions** (taking generic `DateTime<T>`) in `vellum-core`.
+  - Implement SQLite migrations, repositories, constant-time hashed token auth, screen revisions/undo, alert pins, telemetry storage, and `BEGIN IMMEDIATE` transactional orchestration around `vellum-core` decisions in `vellum-store`.
+  - Add `proptest` + targeted `stateright` model tests (`*model*`) against `:memory:` SQLite and bounded `specs/tla/Scheduler.tla` + trace replay (`specs/tla/traces/`).
 
 - **Track B (`crates/vellum-render`):**
   - Bundle crisp open-source sans & mono fonts (`include_bytes!`).
@@ -19,19 +19,20 @@ The Cargo workspace is partitioned so multiple agents can work in parallel with 
   - Wire `axum` server, `/up` healthcheck, TRMNL device API (`/api/setup`, `/api/display`, `/api/log`, `/screens/:filename`), scoped webhooks (`POST /api/webhooks/:slug` with auto-alert hook), Open-Meteo background poller, generic OIDC (PKCE `S256` + `OIDC_ALLOWED_GROUPS`), and Prometheus `/metrics`.
   - Integration tests covering auth rejection (`401`/`403`), device wake loop, alert override, quiet-hours refresh rate, and webhook push → instant PNG render.
 
-- **Track D (`crates/vellum-server/src/mcp.rs` + `web/`):**
+- **Track D (`crates/vellum-server/src/mcp.rs` + Phase 3 Admin UI):**
   - Implement MCP Streamable HTTP (`POST /mcp`) with all 12 tools defined in `SPEC.md` §8 (including dry-run `vellum_preview_screen` returning base64 PNG and `vellum_rollback_screen`).
-  - Build the lightweight embedded Admin UI (`web/`) for live `800×480` preview, playlist & time-window editor, alert pin/clear, device battery/RSSI charts, token creation/revocation, and revision rollback.
+  - Build the pure-Rust SSR (`askama` in `crates/vellum-server/templates/`) + static HTMX/CSS (`web/`) operational Admin UI for live preview, delete/enable/reorder playlist & schedule settings, alert pin/clear, device battery/RSSI charts, token creation/revocation, and revision rollback (screen authoring stays MCP-first).
+  - Verify OIDC end-to-end against a real local **Pocket ID** container in Docker (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), recording the full browser login-to-UI walkthrough as an `.mp4` video attached inline to the PR via `gh pr comment --attach`.
 
-- **Track E (`deploy/` + Verification & Cutover):**
-  - Multi-stage minimal `Dockerfile` (multi-arch `amd64`/`arm64`), `compose.example.yaml`, starter Grafana dashboard JSON for `vellum_*` metrics.
+- **Track E (`deploy/` + `skills/vellum/` + Verification & Cutover — Phase 4):**
+  - Multi-stage minimal `Dockerfile` (multi-arch `amd64`/`arm64`), `compose.example.yaml`, `deploy/proxmox-lxc.sh` Proxmox LXC install script, starter Grafana dashboard JSON for `vellum_*` metrics, and the standalone user-installable end-user agent skill (`skills/vellum/SKILL.md` + `skills/vellum/references/`).
   - Visual verification of all rendered PNGs (default `800×480` + alternate device dimensions), memory benchmark (`< 25 MiB` RSS hard ceiling, `~10–15 MiB` target), and side-by-side shadow deployment before device cutover.
 
 ## Milestones
 
-- [x] **Phase 0:** Private repository initialized, `SPEC.md`, `ROADMAP.md`, `AGENTS.md`, Cargo workspace scaffold, CI workflow.
+- [x] **Phase 0:** Private repository initialized, `SPEC.md`, `ROADMAP.md`, `AGENTS.md`, Cargo workspace scaffold, CI workflow, approve-from-proof verification contract & contributor skills.
 - [ ] **Phase 1 (MVP):** TRMNL protocol + SQLite + pure-Rust renderer + webhooks + `/metrics` + 3 built-in homelab/weather screens.
 - [ ] **Phase 2 (AI & Smart Scheduling):** `/mcp` server + alert pinning + quiet hours + raw SVG & Atkinson raster passthrough.
-- [ ] **Phase 3 (Admin UI & OIDC):** Embedded Web UI behind generic OIDC (PKCE `S256` + group allowlist).
-- [ ] **Phase 4 (Shadow Deploy & Cutover):** Deploy alongside an existing TRMNL server, verify parity & battery metrics, cut over primary device, retire legacy server.
+- [ ] **Phase 3 (Admin UI & OIDC):** Pure-Rust SSR (`askama`) + HTMX operational Web UI behind generic OIDC (PKCE `S256` + group allowlist), verified end-to-end against a local Pocket ID Docker container with recorded `.mp4` PR walkthrough.
+- [ ] **Phase 4 (Packaging, End-User Skill & Shadow Cutover):** Multi-arch Docker image, `deploy/proxmox-lxc.sh`, standalone `skills/vellum/` end-user agent skill, shadow deploy, and device cutover.
 - [ ] **Phase 5 (Open Source):** Scrub review, polish README screenshots/examples, flip GitHub repo to public.

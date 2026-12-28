@@ -17,31 +17,56 @@ check:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
-# Run state-machine proptest & stateright model checks
+# Run state-machine proptest & stateright model checks (tests must include `model` in name/module)
 test-models:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    list_out=$(cargo test --workspace model -- --list)
+    count=$(printf '%s\n' "$list_out" | grep -c ': test$' || true)
+    if [[ "$count" -eq 0 ]]; then
+      echo "SKIPPED: 0 tests matched filter 'model' (pending Track A — report skipped, not passed)."
+      exit 0
+    fi
     PROPTEST_CASES=256 cargo test --workspace model
 
 # Run vellum-render golden PNG & SVG sanitizer verification
 verify-eink:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    list_out=$(cargo test -p vellum-render -- --list)
+    count=$(printf '%s\n' "$list_out" | grep -c ': test$' || true)
+    if [[ "$count" -eq 0 ]]; then
+      echo "SKIPPED: 0 tests in vellum-render (pending Track B — report skipped, not passed)."
+      exit 0
+    fi
     cargo test -p vellum-render
 
-# Intentionally accept updated golden PNGs (ONLY after visually inspecting diffs!)
+# Intentionally accept updated golden PNGs (ONLY after visually inspecting target/eink-diff/*!)
 golden-accept:
     @echo "Updating golden PNGs — visually inspect all changed PNGs before committing."
     UPDATE_GOLDENS=1 cargo test -p vellum-render
 
-# Release-mode render latency check (< 25 ms local target; advisory on shared CI)
+# Release-mode render latency check (tests must be `#[ignore]` and include `bench` in name; < 25 ms local target)
 bench-render:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    list_out=$(cargo test -p vellum-render --release -- --ignored bench --list)
+    count=$(printf '%s\n' "$list_out" | grep -c ': test$' || true)
+    if [[ "$count" -eq 0 ]]; then
+      echo "SKIPPED: 0 #[ignore] tests matched 'bench' in vellum-render (pending Track B)."
+      exit 0
+    fi
     cargo test -p vellum-render --release -- --ignored bench --nocapture
 
-# Run bounded TLA+ TLC model checker when specs/tla/Scheduler.tla exists
+# Run bounded TLA+ TLC model checker when specs/tla/Scheduler.tla exists (requires Java 17+)
 tla:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ ! -f specs/tla/Scheduler.tla ]]; then
-      echo "No specs/tla/Scheduler.tla yet — skipping TLC (introduced with Track A/C scheduler)."
+      echo "SKIPPED: specs/tla/Scheduler.tla not yet scaffolded (pending Track A — report skipped, not passed)."
       exit 0
     fi
+    command -v java >/dev/null 2>&1 || { echo "ERROR: java (17+) is required to run TLC."; exit 1; }
     TLA_JAR="${TLA2TOOLS_JAR:-.artifacts/tla2tools.jar}"
     if [[ ! -f "$TLA_JAR" ]]; then
       mkdir -p "$(dirname "$TLA_JAR")"
