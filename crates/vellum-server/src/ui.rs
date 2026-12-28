@@ -17,7 +17,8 @@ use vellum_core::types::{
 };
 use vellum_core::{DAYS_MASK_ALL, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use vellum_store::{
-    RegisterDeviceInput, SetPlaylistInput, SetPlaylistItemInput, UpsertAlertPinInput,
+    RegisterDeviceInput, SetPlaylistInput, SetPlaylistItemInput, UpdateDeviceSettingsInput,
+    UpsertAlertPinInput,
 };
 
 use crate::oidc::{AuthenticatedAdmin, resolve_admin_session, verify_csrf_request};
@@ -42,6 +43,10 @@ pub fn ui_router() -> Router<Arc<AppState>> {
         )
         .route("/ui/devices", get(handle_devices))
         .route("/ui/devices", post(handle_register_device))
+        .route(
+            "/ui/devices/{id}/settings",
+            post(handle_update_device_settings),
+        )
         .route("/ui/devices/{id}/playlist", post(handle_save_playlist))
         .route("/ui/tokens", get(handle_tokens))
         .route("/ui/tokens", post(handle_create_token))
@@ -174,6 +179,7 @@ struct DevicePanelView {
     height: u32,
     bit_depth: u8,
     timezone: String,
+    timezone_input: String,
     last_seen: String,
     latest_battery: String,
     latest_rssi: String,
@@ -200,6 +206,7 @@ struct DevicesTemplate {
     flash_ok: Option<String>,
     flash_err: Option<String>,
     created_device_key: Option<String>,
+    server_timezone: String,
     devices: Vec<DevicePanelView>,
 }
 
@@ -637,6 +644,59 @@ async fn handle_register_device(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateDeviceSettingsForm {
+    #[serde(default, rename = "_csrf")]
+    csrf: String,
+    name: String,
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    #[serde(default)]
+    timezone: Option<String>,
+}
+
+async fn handle_update_device_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Form(form): Form<UpdateDeviceSettingsForm>,
+) -> Response {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&form.csrf)) {
+        return resp;
+    }
+    let Ok(bit_depth) = BitDepth::from_u8(form.bit_depth) else {
+        return redirect_flash(
+            "/ui/devices",
+            None,
+            Some("Bit depth must be 1 (B&W) or 2 (4-level grayscale)"),
+        );
+    };
+
+    let input = UpdateDeviceSettingsInput {
+        name: form.name,
+        width: form.width,
+        height: form.height,
+        bit_depth,
+        timezone: form.timezone,
+    };
+
+    match state.store.update_device_settings(&device_id, input) {
+        Ok(dev) => redirect_flash(
+            "/ui/devices",
+            Some(&format!(
+                "Updated settings for '{}' ({}×{}, {}-bit)",
+                dev.name,
+                dev.width,
+                dev.height,
+                dev.bit_depth.as_u8()
+            )),
+            None,
+        ),
+        Err(err) => redirect_flash("/ui/devices", None, Some(&err.to_string())),
+    }
+}
+
 async fn handle_save_playlist(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -897,6 +957,7 @@ fn render_devices_page(
             width: d.width,
             height: d.height,
             bit_depth: d.bit_depth.as_u8(),
+            timezone_input: d.timezone.clone().unwrap_or_default(),
             timezone: d.timezone.unwrap_or_else(|| state.config.timezone.clone()),
             last_seen: d
                 .last_seen_at
@@ -929,6 +990,7 @@ fn render_devices_page(
         flash_ok,
         flash_err,
         created_device_key,
+        server_timezone: state.config.timezone.clone(),
         devices,
     })
 }

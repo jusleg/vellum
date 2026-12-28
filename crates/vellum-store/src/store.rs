@@ -81,6 +81,15 @@ pub struct RegisteredDevice {
 }
 
 #[derive(Debug, Clone)]
+pub struct UpdateDeviceSettingsInput {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: BitDepth,
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TelemetryInput {
     pub device_id: String,
     pub battery_voltage: Option<f64>,
@@ -373,6 +382,69 @@ impl Store {
         )
         .optional()
         .map_err(StoreError::from)
+    }
+
+    /// Updates mutable display/identity settings for an existing device inside a `BEGIN IMMEDIATE`
+    /// transaction. Passing `timezone: None` (or blank) resets the device to the server default.
+    pub fn update_device_settings(
+        &self,
+        device_id: &str,
+        input: UpdateDeviceSettingsInput,
+    ) -> Result<Device, StoreError> {
+        let name = input.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "device name cannot be empty".to_owned(),
+            ));
+        }
+        if name.chars().count() > 128 {
+            return Err(StoreError::InvalidInput(
+                "device name must be at most 128 characters".to_owned(),
+            ));
+        }
+        validate_dimensions(input.width, input.height)?;
+        let timezone = input
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref tz) = timezone {
+            Tz::from_str(tz)
+                .map_err(|_| StoreError::InvalidInput(format!("invalid IANA timezone '{tz}'")))?;
+        }
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE devices
+             SET name = ?1, width = ?2, height = ?3, bit_depth = ?4, timezone = ?5
+             WHERE id = ?6",
+            params![
+                name,
+                i64::from(input.width),
+                i64::from(input.height),
+                i64::from(input.bit_depth.as_u8()),
+                timezone,
+                device_id,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(format!(
+                "device '{device_id}' not found"
+            )));
+        }
+        let device = tx.query_row(
+            "SELECT id, mac, name, friendly_id, width, height, bit_depth, timezone,
+                    default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                    last_seen_at, created_at
+             FROM devices
+             WHERE id = ?1",
+            params![device_id],
+            row_to_device,
+        )?;
+        tx.commit()?;
+        Ok(device)
     }
 
     /// Authenticates a device using constant-time SHA-256 digest comparison (`INV-SEC-01`).

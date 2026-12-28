@@ -33,12 +33,12 @@
     </label>
     <label>Bit Depth
       <select name="bit_depth">
-        <option value="1" selected>1-bit (OG)</option>
-        <option value="2">2-bit (4-level)</option>
+        <option value="1" selected>1-bit (B&amp;W OG)</option>
+        <option value="2">2-bit (4-level grayscale)</option>
       </select>
     </label>
     <label>Timezone (IANA, optional)
-      <input type="text" name="timezone" placeholder="UTC">
+      <input type="text" name="timezone" placeholder="{{ server_timezone }}">
     </label>
     <button type="submit" class="primary" data-testid="btn-register-device">Register Device</button>
   </form>
@@ -91,6 +91,34 @@
         {% endif %}
       </div>
     </div>
+
+    <form method="post" action="/ui/devices/{{ dev.id }}/settings" data-testid="form-device-settings-{{ dev.mac }}" style="margin-bottom:16px">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <h3 style="margin:14px 0 8px;font-size:14px">Device Settings (Display &amp; Bit Depth)</h3>
+      <div class="form-grid" style="margin-bottom:10px">
+        <label>Device Name
+          <input type="text" name="name" value="{{ dev.name }}" required maxlength="128" data-testid="input-edit-name-{{ dev.mac }}">
+        </label>
+        <label>Width (px)
+          <input type="number" name="width" value="{{ dev.width }}" min="64" max="4096" required>
+        </label>
+        <label>Height (px)
+          <input type="number" name="height" value="{{ dev.height }}" min="64" max="4096" required>
+        </label>
+        <label>Bit Depth
+          <select name="bit_depth" data-testid="select-edit-bit-depth-{{ dev.mac }}">
+            <option value="1" {% if dev.bit_depth == 1 %}selected{% endif %}>1-bit (B&amp;W OG)</option>
+            <option value="2" {% if dev.bit_depth == 2 %}selected{% endif %}>2-bit (4-level grayscale)</option>
+          </select>
+        </label>
+        <label>Timezone (IANA, blank = {{ server_timezone }})
+          <input type="text" name="timezone" value="{{ dev.timezone_input }}" placeholder="{{ server_timezone }}" data-testid="input-edit-timezone-{{ dev.mac }}">
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary" data-testid="btn-save-device-{{ dev.mac }}">Save Device Settings</button>
+      </div>
+    </form>
 
     <form method="post" action="/ui/devices/{{ dev.id }}/playlist" data-testid="form-playlist-{{ dev.mac }}">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
