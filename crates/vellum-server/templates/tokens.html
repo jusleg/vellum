@@ -79,4 +79,51 @@
     </tbody>
   </table>
 </section>
+
+<section class="panel" data-testid="oauth-tokens-panel">
+  <h2>Connected OAuth 2.1 MCP Clients</h2>
+  <p style="margin:0 0 12px;color:var(--muted);font-size:13px">
+    AI clients authorized via <code>/.well-known/oauth-protected-resource</code> (PKCE S256) with user-selected scopes.
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Client</th>
+        <th>User</th>
+        <th>Granted Scopes</th>
+        <th>Created</th>
+        <th>Last Used</th>
+        <th>Status / Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if oauth_tokens.is_empty() %}
+      <tr><td colspan="6" class="mono" style="color:var(--muted)">No OAuth MCP clients connected yet.</td></tr>
+      {% else %}
+        {% for t in oauth_tokens %}
+        <tr data-testid="oauth-token-row-{{ t.client_name }}">
+          <td><strong>{{ t.client_name }}</strong></td>
+          <td class="mono">{{ t.subject }}</td>
+          <td>
+            {% for sc in t.scopes %}
+              <span class="pill {% if sc == "mcp:delete" %}critical{% else %}dark{% endif %}">{{ sc }}</span>
+            {% endfor %}
+          </td>
+          <td class="mono">{{ t.created_at }}</td>
+          <td class="mono">{{ t.last_used }}</td>
+          <td>
+            {% if t.revoked %}
+              <span class="pill" data-testid="oauth-revoked-{{ t.client_name }}">revoked</span>
+            {% else %}
+              <form method="post" action="/ui/oauth-tokens/{{ t.id }}/revoke" style="margin:0">
+                <button type="submit" class="danger" data-testid="btn-revoke-oauth-{{ t.client_name }}">Revoke</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</section>
 {% endblock %}

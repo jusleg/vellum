@@ -30,14 +30,16 @@ sequenceDiagram
     end
 
     rect rgb(240, 248, 255)
-        Note over Agent,Ren: Built-in MCP Streamable HTTP (POST /mcp)
-        Agent->>Srv: POST /mcp JSON-RPC (Bearer token, scope='mcp')
-        Srv->>Store: Constant-time verify SHA-256(token) with scope='mcp' [INV-SEC-01]
-        alt Read / Dry-run (e.g. vellum_preview_screen)
+        Note over Agent,Ren: Built-in MCP Streamable HTTP (POST /mcp) with OAuth 2.1 or Static Bearer
+        Agent->>Srv: POST /mcp JSON-RPC (Bearer OAuth 2.1 scoped token or static scope='mcp' token)
+        Srv->>Store: Constant-time verify SHA-256(token) and check required mcp:* scope (INV-SEC-01)
+        alt Unauthorized
+            Srv-->>Agent: 401 Unauthorized (WWW-Authenticate resource_metadata RFC 9728)
+        else Read / Dry-run (e.g. vellum_preview_screen, requires mcp:read)
             Srv->>Ren: Validate & sanitize DSL/SVG -> render PNG in memory
             Ren-->>Srv: Base64 PNG + render_ms (no DB write)
             Srv-->>Agent: JSON-RPC result
-        else Write (e.g. vellum_upsert_screen / vellum_rollback_screen)
+        else Write (e.g. vellum_upsert_screen / vellum_rollback_screen, requires mcp:write)
             Srv->>Store: Snapshot new monotonic revision & re-render [INV-REV-01]
             Srv-->>Agent: JSON-RPC result { revision, rendered_hash }
         end

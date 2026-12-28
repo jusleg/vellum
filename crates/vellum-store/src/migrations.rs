@@ -9,10 +9,11 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial_schema",
-    sql: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial_schema",
+        sql: r#"
         CREATE TABLE devices (
             id TEXT PRIMARY KEY,
             mac TEXT NOT NULL UNIQUE,
@@ -191,9 +192,54 @@ const MIGRATIONS: &[Migration] = &[Migration {
         CREATE INDEX idx_oidc_sessions_expires
             ON oidc_sessions (expires_at);
     "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "0002_mcp_oauth",
+        sql: r#"
+        CREATE TABLE oauth_clients (
+            client_id TEXT PRIMARY KEY,
+            client_name TEXT NOT NULL,
+            redirect_uris_json TEXT NOT NULL,
+            grant_types_json TEXT NOT NULL,
+            token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+            created_at TEXT NOT NULL
+        );
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+        CREATE TABLE oauth_auth_codes (
+            code_hash TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+            subject TEXT NOT NULL,
+            redirect_uri TEXT NOT NULL,
+            code_challenge TEXT NOT NULL,
+            scopes_json TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_oauth_auth_codes_expires
+            ON oauth_auth_codes (expires_at);
+
+        CREATE TABLE oauth_tokens (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+            client_name TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            access_token_hash TEXT NOT NULL UNIQUE,
+            refresh_token_hash TEXT UNIQUE,
+            scopes_json TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            refresh_expires_at TEXT,
+            last_used_at TEXT,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+        );
+        CREATE INDEX idx_oauth_tokens_active
+            ON oauth_tokens (revoked_at, expires_at);
+    "#,
+    },
+];
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(

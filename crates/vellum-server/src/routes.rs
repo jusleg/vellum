@@ -25,6 +25,7 @@ use vellum_store::{
 use crate::cache::CacheReadError;
 use crate::mcp::mcp_router;
 use crate::metrics::{DeviceLabels, WebhookLabels};
+use crate::oauth::oauth_router;
 use crate::oidc::oidc_router;
 use crate::state::AppState;
 use crate::ui::ui_router;
@@ -43,6 +44,7 @@ pub fn app_router(state: Arc<AppState>) -> Router {
         .route("/screens/{filename}", get(handle_screen_png))
         .merge(webhook_route)
         .merge(mcp_router())
+        .merge(oauth_router())
         .merge(oidc_router())
         .merge(ui_router())
         .layer(TraceLayer::new_for_http())

@@ -221,7 +221,9 @@ On `GET /api/display` for device `D` at resolved local wall-clock time `T`:
 
 ## 8. Built-In MCP Server (`POST /mcp`)
 
-- **Transport:** MCP Streamable HTTP (`JSON-RPC 2.0`), authenticated via `Authorization: Bearer <token>` with `scope = 'mcp'`.
+- **Transport:** MCP Streamable HTTP (`JSON-RPC 2.0`), supporting **both**:
+  1. **MCP OAuth 2.1 Authorization** (`/.well-known/oauth-protected-resource` RFC 9728, `/.well-known/oauth-authorization-server` RFC 8414, `POST /oauth/register` RFC 7591 DCR, `GET/POST /oauth/authorize` PKCE `S256` with Pocket ID login + granular permission consent UI, `POST /oauth/token` with refresh rotation) enforcing user-selected scopes: `mcp:read`, `mcp:write`, `mcp:alerts`, `mcp:playlists`, `mcp:delete`.
+  2. **Static Bearer tokens** (`Authorization: Bearer <token>` with `scope = 'mcp'`) created in `/ui/tokens` for headless automation (grants all 5 MCP scopes).
 - **Safety:** All mutating tools support dry-run preview or record a `screen_revisions` snapshot for instant undo via `vellum_rollback_screen`.
 
 | Tool | Read/Write | Description |

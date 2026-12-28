@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use vellum_core::dsl::ScreenDoc;
 use vellum_core::scheduler::TimeWindow;
 use vellum_core::types::{
-    AlertSeverity, BitDepth, DitherMode, RenderTarget, RevisionAuthor, ScreenKind, TokenScope,
-    validate_dimensions, validate_slug,
+    AlertSeverity, BitDepth, DitherMode, McpScope, RenderTarget, RevisionAuthor, ScreenKind,
+    TokenScope, validate_dimensions, validate_slug,
 };
 use vellum_core::{DAYS_MASK_ALL, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use vellum_render::RenderedPng;
@@ -91,25 +91,27 @@ async fn handle_mcp(
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
     let Some(token) = bearer_token(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing Bearer MCP token" })),
-        )
-            .into_response();
+        return unauthorized_mcp_response(&state, "missing Bearer MCP token");
     };
 
     let now = Utc::now();
-    if state
+    // Accept either a static `TokenScope::Mcp` token (full MCP scopes) or a scoped
+    // OAuth 2.1 access token (`oauth_tokens`, granting only user-approved scopes).
+    let granted_scopes: Vec<McpScope> = if state
         .store
         .verify_token(token, TokenScope::Mcp, None, now)
-        .is_err()
+        .is_ok()
     {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized MCP token" })),
-        )
-            .into_response();
-    }
+        McpScope::ALL.to_vec()
+    } else if let Ok(Some(oauth_tok)) = state.store.verify_oauth_access_token(token, now) {
+        oauth_tok
+            .scopes
+            .iter()
+            .filter_map(|s| McpScope::parse(s))
+            .collect()
+    } else {
+        return unauthorized_mcp_response(&state, "unauthorized MCP token");
+    };
 
     if req.jsonrpc != "2.0" {
         return (
@@ -144,22 +146,74 @@ async fn handle_mcp(
         ),
         "ping" => JsonRpcResponse::ok(req.id, json!({})),
         "tools/list" => JsonRpcResponse::ok(req.id, json!({ "tools": tool_definitions() })),
-        "tools/call" => dispatch_tool_call(&state, req.id, req.params, now),
+        "tools/call" => dispatch_tool_call(&state, req.id, req.params, &granted_scopes, now),
         other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {other}")),
     };
 
     (StatusCode::OK, Json(resp)).into_response()
 }
 
+fn unauthorized_mcp_response(state: &AppState, msg: &str) -> Response {
+    let metadata_url = format!(
+        "{}/.well-known/oauth-protected-resource",
+        state.config.public_base_url
+    );
+    let www_auth = format!(r#"Bearer resource_metadata="{metadata_url}""#);
+    let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "error": msg }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&www_auth) {
+        resp.headers_mut().insert(WWW_AUTHENTICATE, val);
+    }
+    resp
+}
+
+fn required_scope_for_tool(tool_name: &str) -> Option<McpScope> {
+    match tool_name {
+        "vellum_list_screens"
+        | "vellum_get_screen"
+        | "vellum_preview_screen"
+        | "vellum_get_playlist"
+        | "vellum_get_device_health" => Some(McpScope::Read),
+        "vellum_upsert_screen" | "vellum_push_data" | "vellum_rollback_screen" => {
+            Some(McpScope::Write)
+        }
+        "vellum_pin_alert" | "vellum_clear_alert" => Some(McpScope::Alerts),
+        "vellum_set_playlist" => Some(McpScope::Playlists),
+        "vellum_delete_screen" => Some(McpScope::Delete),
+        _ => None,
+    }
+}
+
 fn dispatch_tool_call(
     state: &AppState,
     id: Option<Value>,
     params: Value,
+    granted_scopes: &[McpScope],
     now: DateTime<Utc>,
 ) -> JsonRpcResponse {
     let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
         return JsonRpcResponse::err(id, -32602, "missing params.name");
     };
+    let Some(needed_scope) = required_scope_for_tool(tool_name) else {
+        record_mcp_metric(state, tool_name, "unknown");
+        return JsonRpcResponse::err(id, -32602, format!("unknown tool: {tool_name}"));
+    };
+    if !granted_scopes.contains(&needed_scope) {
+        record_mcp_metric(state, tool_name, "forbidden");
+        return JsonRpcResponse::ok(
+            id,
+            json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": format!(
+                        "insufficient scope: tool '{tool_name}' requires '{}' (not granted on this OAuth token)",
+                        needed_scope.as_str()
+                    )
+                }]
+            }),
+        );
+    }
+
     let args = params
         .get("arguments")
         .cloned()
@@ -178,10 +232,7 @@ fn dispatch_tool_call(
         "vellum_get_playlist" => tool_get_playlist(state, &args),
         "vellum_set_playlist" => tool_set_playlist(state, &args, now),
         "vellum_get_device_health" => tool_get_device_health(state, &args, now),
-        unknown => {
-            record_mcp_metric(state, unknown, "unknown");
-            return JsonRpcResponse::err(id, -32602, format!("unknown tool: {unknown}"));
-        }
+        _ => unreachable!(),
     };
 
     match outcome {

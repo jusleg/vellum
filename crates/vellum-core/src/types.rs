@@ -154,6 +154,66 @@ pub enum TokenScope {
     Admin,
 }
 
+/// Granular permission scopes for MCP OAuth 2.1 access tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McpScope {
+    #[serde(rename = "mcp:read")]
+    Read,
+    #[serde(rename = "mcp:write")]
+    Write,
+    #[serde(rename = "mcp:alerts")]
+    Alerts,
+    #[serde(rename = "mcp:playlists")]
+    Playlists,
+    #[serde(rename = "mcp:delete")]
+    Delete,
+}
+
+impl McpScope {
+    pub const ALL: &'static [McpScope] = &[
+        McpScope::Read,
+        McpScope::Write,
+        McpScope::Alerts,
+        McpScope::Playlists,
+        McpScope::Delete,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "mcp:read",
+            Self::Write => "mcp:write",
+            Self::Alerts => "mcp:alerts",
+            Self::Playlists => "mcp:playlists",
+            Self::Delete => "mcp:delete",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "mcp:read" => Some(Self::Read),
+            "mcp:write" => Some(Self::Write),
+            "mcp:alerts" => Some(Self::Alerts),
+            "mcp:playlists" => Some(Self::Playlists),
+            "mcp:delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Read => "Read screens, previews, playlists & device health",
+            Self::Write => "Create/update screens, push data & roll back revisions",
+            Self::Alerts => "Pin and clear priority outage alerts",
+            Self::Playlists => "Edit device playlists, time windows & quiet hours",
+            Self::Delete => "Delete screens (destructive)",
+        }
+    }
+
+    pub fn is_destructive(self) -> bool {
+        matches!(self, Self::Delete)
+    }
+}
+
 impl TokenScope {
     pub fn as_str(self) -> &'static str {
         match self {

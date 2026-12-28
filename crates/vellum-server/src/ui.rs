@@ -44,6 +44,10 @@ pub fn ui_router() -> Router<Arc<AppState>> {
         .route("/ui/tokens", get(handle_tokens))
         .route("/ui/tokens", post(handle_create_token))
         .route("/ui/tokens/{id}/revoke", post(handle_revoke_token))
+        .route(
+            "/ui/oauth-tokens/{id}/revoke",
+            post(handle_revoke_oauth_token),
+        )
 }
 
 async fn handle_static(Path(path): Path<String>) -> Response {
@@ -198,6 +202,16 @@ struct TokenRowView {
     revoked: bool,
 }
 
+struct OAuthTokenRowView {
+    id: String,
+    client_name: String,
+    subject: String,
+    scopes: Vec<String>,
+    created_at: String,
+    last_used: String,
+    revoked: bool,
+}
+
 #[derive(Template)]
 #[template(path = "tokens.html")]
 struct TokensTemplate {
@@ -210,6 +224,7 @@ struct TokensTemplate {
     created_token: Option<String>,
     screen_slugs: Vec<String>,
     tokens: Vec<TokenRowView>,
+    oauth_tokens: Vec<OAuthTokenRowView>,
 }
 
 async fn handle_overview(
@@ -698,6 +713,20 @@ async fn handle_revoke_token(
     }
 }
 
+async fn handle_revoke_oauth_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = require_admin_post(&state, &headers) {
+        return resp;
+    }
+    match state.store.revoke_oauth_token(&id, Utc::now()) {
+        Ok(_) => redirect_flash("/ui/tokens", Some("OAuth MCP connection revoked"), None),
+        Err(err) => redirect_flash("/ui/tokens", None, Some(&err.to_string())),
+    }
+}
+
 fn render_devices_page(
     state: &AppState,
     admin: &AuthenticatedAdmin,
@@ -851,6 +880,25 @@ fn render_tokens_page(
         })
         .collect();
 
+    let oauth_tokens = state
+        .store
+        .list_oauth_tokens()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| OAuthTokenRowView {
+            id: t.id,
+            client_name: t.client_name,
+            subject: t.subject,
+            scopes: t.scopes,
+            created_at: t.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            last_used: t
+                .last_used_at
+                .map(|ts| ts.format("%Y-%m-%d %H:%M UTC").to_string())
+                .unwrap_or_else(|| "never".to_owned()),
+            revoked: t.revoked_at.is_some(),
+        })
+        .collect();
+
     render_template(TokensTemplate {
         page_title: "Tokens".to_owned(),
         active_nav: "tokens",
@@ -861,6 +909,7 @@ fn render_tokens_page(
         created_token,
         screen_slugs,
         tokens,
+        oauth_tokens,
     })
 }
 

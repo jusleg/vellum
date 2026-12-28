@@ -21,8 +21,9 @@ use vellum_core::{
 };
 
 use crate::auth::{
-    CreatedSession, CreatedToken, OidcSession, PendingOidcAuth, compute_content_hash,
-    constant_time_eq_hex, generate_friendly_id, generate_secret_token, sha256_hex,
+    CreatedOAuthToken, CreatedSession, CreatedToken, OAuthAuthCode, OAuthClient, OAuthTokenRecord,
+    OidcSession, PendingOidcAuth, compute_content_hash, constant_time_eq_hex, generate_friendly_id,
+    generate_secret_token, sha256_hex,
 };
 use crate::error::StoreError;
 use crate::migrations::run_migrations;
@@ -2005,6 +2006,476 @@ impl Store {
         )?;
         Ok(changed > 0)
     }
+
+    // -------------------------------------------------------------------------
+    // MCP OAuth 2.1 (RFC 7591 DCR, Single-Use PKCE Codes, Scoped Tokens)
+    // -------------------------------------------------------------------------
+
+    pub fn register_oauth_client(
+        &self,
+        client_name: &str,
+        redirect_uris: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<OAuthClient, StoreError> {
+        let name = client_name.trim();
+        if name.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "client_name cannot be empty".to_owned(),
+            ));
+        }
+        if redirect_uris.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "redirect_uris must include at least one URI".to_owned(),
+            ));
+        }
+        for uri in redirect_uris {
+            if !is_safe_oauth_redirect_uri(uri) {
+                return Err(StoreError::InvalidInput(format!(
+                    "disallowed redirect_uri '{uri}': must use https:// or loopback http://localhost|127.0.0.1|[::1]"
+                )));
+            }
+        }
+
+        let client_id = format!("vlm_cli_{}", Uuid::new_v4().simple());
+        let grant_types = vec!["authorization_code".to_owned(), "refresh_token".to_owned()];
+        let uris_json = serde_json::to_string(redirect_uris)?;
+        let grants_json = serde_json::to_string(&grant_types)?;
+        let now_str = fmt_ts(now);
+
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO oauth_clients (
+                client_id, client_name, redirect_uris_json, grant_types_json,
+                token_endpoint_auth_method, created_at
+             ) VALUES (?1, ?2, ?3, ?4, 'none', ?5)",
+            params![client_id, name, uris_json, grants_json, now_str],
+        )?;
+
+        Ok(OAuthClient {
+            client_id,
+            client_name: name.to_owned(),
+            redirect_uris: redirect_uris.to_vec(),
+            grant_types,
+            token_endpoint_auth_method: "none".to_owned(),
+            created_at: now,
+        })
+    }
+
+    pub fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClient>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT client_id, client_name, redirect_uris_json, grant_types_json,
+                    token_endpoint_auth_method, created_at
+             FROM oauth_clients WHERE client_id = ?1",
+            params![client_id],
+            |row| {
+                let uris_raw: String = row.get(2)?;
+                let grants_raw: String = row.get(3)?;
+                let redirect_uris: Vec<String> =
+                    serde_json::from_str(&uris_raw).unwrap_or_default();
+                let grant_types: Vec<String> =
+                    serde_json::from_str(&grants_raw).unwrap_or_default();
+                Ok(OAuthClient {
+                    client_id: row.get(0)?,
+                    client_name: row.get(1)?,
+                    redirect_uris,
+                    grant_types,
+                    token_endpoint_auth_method: row.get(4)?,
+                    created_at: parse_ts_col(row, 5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_oauth_auth_code(
+        &self,
+        client_id: &str,
+        subject: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        scopes: &[String],
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<String, StoreError> {
+        if scopes.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "at least one scope must be granted".to_owned(),
+            ));
+        }
+        let plaintext_code = generate_secret_token("vlm_code_");
+        let code_hash = sha256_hex(plaintext_code.as_bytes());
+        let scopes_json = serde_json::to_string(scopes)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO oauth_auth_codes (
+                code_hash, client_id, subject, redirect_uri, code_challenge,
+                scopes_json, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                code_hash,
+                client_id,
+                subject,
+                redirect_uri,
+                code_challenge,
+                scopes_json,
+                fmt_ts(expires_at),
+                fmt_ts(now),
+            ],
+        )?;
+        Ok(plaintext_code)
+    }
+
+    /// Atomically consumes and deletes a single-use OAuth authorization code (`BEGIN IMMEDIATE`).
+    pub fn consume_oauth_auth_code(
+        &self,
+        plaintext_code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<OAuthAuthCode>, StoreError> {
+        if plaintext_code.is_empty() {
+            return Ok(None);
+        }
+        let code_hash = sha256_hex(plaintext_code.as_bytes());
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let row: Option<OAuthAuthCode> = tx
+            .query_row(
+                "SELECT client_id, subject, redirect_uri, code_challenge, scopes_json,
+                        expires_at, created_at
+                 FROM oauth_auth_codes WHERE code_hash = ?1",
+                params![code_hash],
+                |r| {
+                    let scopes_raw: String = r.get(4)?;
+                    let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+                    Ok(OAuthAuthCode {
+                        client_id: r.get(0)?,
+                        subject: r.get(1)?,
+                        redirect_uri: r.get(2)?,
+                        code_challenge: r.get(3)?,
+                        scopes,
+                        expires_at: parse_ts_col(r, 5)?,
+                        created_at: parse_ts_col(r, 6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(found) = row {
+            tx.execute(
+                "DELETE FROM oauth_auth_codes WHERE code_hash = ?1",
+                params![code_hash],
+            )?;
+            tx.commit()?;
+            if found.expires_at <= now {
+                return Ok(None);
+            }
+            return Ok(Some(found));
+        }
+
+        tx.commit()?;
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_oauth_token(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        subject: &str,
+        scopes: &[String],
+        expires_at: DateTime<Utc>,
+        refresh_expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<CreatedOAuthToken, StoreError> {
+        let id = Uuid::new_v4().to_string();
+        let access_token = generate_secret_token("vlm_oa_");
+        let refresh_token = generate_secret_token("vlm_or_");
+        let access_hash = sha256_hex(access_token.as_bytes());
+        let refresh_hash = sha256_hex(refresh_token.as_bytes());
+        let scopes_json = serde_json::to_string(scopes)?;
+        let now_str = fmt_ts(now);
+
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO oauth_tokens (
+                id, client_id, client_name, subject, access_token_hash, refresh_token_hash,
+                scopes_json, expires_at, refresh_expires_at, last_used_at, created_at, revoked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL)",
+            params![
+                id,
+                client_id,
+                client_name,
+                subject,
+                access_hash,
+                refresh_hash,
+                scopes_json,
+                fmt_ts(expires_at),
+                fmt_ts(refresh_expires_at),
+                now_str,
+            ],
+        )?;
+
+        Ok(CreatedOAuthToken {
+            record: OAuthTokenRecord {
+                id,
+                client_id: client_id.to_owned(),
+                client_name: client_name.to_owned(),
+                subject: subject.to_owned(),
+                scopes: scopes.to_vec(),
+                expires_at,
+                refresh_expires_at: Some(refresh_expires_at),
+                last_used_at: None,
+                created_at: now,
+                revoked_at: None,
+            },
+            access_token,
+            refresh_token,
+        })
+    }
+
+    /// Verifies an OAuth 2.1 access token in constant time (`INV-SEC-01`) and updates `last_used_at`.
+    pub fn verify_oauth_access_token(
+        &self,
+        plaintext_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<OAuthTokenRecord>, StoreError> {
+        if plaintext_token.is_empty() {
+            return Ok(None);
+        }
+        let candidate_hash = sha256_hex(plaintext_token.as_bytes());
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, client_id, client_name, subject, scopes_json, expires_at,
+                    refresh_expires_at, last_used_at, created_at, revoked_at, access_token_hash
+             FROM oauth_tokens
+             WHERE revoked_at IS NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scopes_raw: String = row.get(4)?;
+            let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+            let rec = OAuthTokenRecord {
+                id: row.get(0)?,
+                client_id: row.get(1)?,
+                client_name: row.get(2)?,
+                subject: row.get(3)?,
+                scopes,
+                expires_at: parse_ts_col(row, 5)?,
+                refresh_expires_at: parse_opt_ts_col(row, 6)?,
+                last_used_at: parse_opt_ts_col(row, 7)?,
+                created_at: parse_ts_col(row, 8)?,
+                revoked_at: parse_opt_ts_col(row, 9)?,
+            };
+            let stored_hash: String = row.get(10)?;
+            Ok((rec, stored_hash))
+        })?;
+
+        let mut matched: Option<OAuthTokenRecord> = None;
+        for row in rows {
+            let (rec, stored_hash) = row?;
+            if constant_time_eq_hex(&candidate_hash, &stored_hash) && rec.expires_at > now {
+                matched = Some(rec);
+            }
+        }
+        drop(stmt);
+
+        if let Some(mut rec) = matched {
+            let _ = conn.execute(
+                "UPDATE oauth_tokens SET last_used_at = ?1 WHERE id = ?2",
+                params![fmt_ts(now), rec.id],
+            );
+            rec.last_used_at = Some(now);
+            return Ok(Some(rec));
+        }
+        Ok(None)
+    }
+
+    /// Atomically rotates an OAuth 2.1 refresh token into a fresh access + refresh token pair.
+    pub fn rotate_oauth_refresh_token(
+        &self,
+        plaintext_refresh: &str,
+        client_id: &str,
+        expires_at: DateTime<Utc>,
+        refresh_expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<CreatedOAuthToken>, StoreError> {
+        if plaintext_refresh.is_empty() {
+            return Ok(None);
+        }
+        let candidate_hash = sha256_hex(plaintext_refresh.as_bytes());
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        struct RefreshCandidate {
+            old_id: String,
+            client_name: String,
+            subject: String,
+            scopes: Vec<String>,
+            old_ref_exp: Option<DateTime<Utc>>,
+            stored_hash: String,
+        }
+
+        let existing: Option<RefreshCandidate> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, client_name, subject, scopes_json, refresh_expires_at, refresh_token_hash
+                 FROM oauth_tokens
+                 WHERE client_id = ?1 AND revoked_at IS NULL AND refresh_token_hash IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![client_id], |row| {
+                let scopes_raw: String = row.get(3)?;
+                let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+                Ok(RefreshCandidate {
+                    old_id: row.get(0)?,
+                    client_name: row.get(1)?,
+                    subject: row.get(2)?,
+                    scopes,
+                    old_ref_exp: parse_opt_ts_col(row, 4)?,
+                    stored_hash: row.get(5)?,
+                })
+            })?;
+            let mut found = None;
+            for r in rows {
+                let item = r?;
+                if constant_time_eq_hex(&candidate_hash, &item.stored_hash) {
+                    found = Some(item);
+                }
+            }
+            found
+        };
+
+        let Some(RefreshCandidate {
+            old_id,
+            client_name,
+            subject,
+            scopes,
+            old_ref_exp,
+            ..
+        }) = existing
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if old_ref_exp.is_some_and(|exp| exp <= now) {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // Revoke old token row and issue rotated pair in the same transaction.
+        let now_str = fmt_ts(now);
+        tx.execute(
+            "UPDATE oauth_tokens SET revoked_at = ?1 WHERE id = ?2",
+            params![now_str, old_id],
+        )?;
+
+        let new_id = Uuid::new_v4().to_string();
+        let access_token = generate_secret_token("vlm_oa_");
+        let refresh_token = generate_secret_token("vlm_or_");
+        let access_hash = sha256_hex(access_token.as_bytes());
+        let refresh_hash = sha256_hex(refresh_token.as_bytes());
+        let scopes_json = serde_json::to_string(&scopes)?;
+
+        tx.execute(
+            "INSERT INTO oauth_tokens (
+                id, client_id, client_name, subject, access_token_hash, refresh_token_hash,
+                scopes_json, expires_at, refresh_expires_at, last_used_at, created_at, revoked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL)",
+            params![
+                new_id,
+                client_id,
+                client_name,
+                subject,
+                access_hash,
+                refresh_hash,
+                scopes_json,
+                fmt_ts(expires_at),
+                fmt_ts(refresh_expires_at),
+                now_str,
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(Some(CreatedOAuthToken {
+            record: OAuthTokenRecord {
+                id: new_id,
+                client_id: client_id.to_owned(),
+                client_name,
+                subject,
+                scopes,
+                expires_at,
+                refresh_expires_at: Some(refresh_expires_at),
+                last_used_at: None,
+                created_at: now,
+                revoked_at: None,
+            },
+            access_token,
+            refresh_token,
+        }))
+    }
+
+    pub fn list_oauth_tokens(&self) -> Result<Vec<OAuthTokenRecord>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, client_id, client_name, subject, scopes_json, expires_at,
+                    refresh_expires_at, last_used_at, created_at, revoked_at
+             FROM oauth_tokens
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scopes_raw: String = row.get(4)?;
+            let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+            Ok(OAuthTokenRecord {
+                id: row.get(0)?,
+                client_id: row.get(1)?,
+                client_name: row.get(2)?,
+                subject: row.get(3)?,
+                scopes,
+                expires_at: parse_ts_col(row, 5)?,
+                refresh_expires_at: parse_opt_ts_col(row, 6)?,
+                last_used_at: parse_opt_ts_col(row, 7)?,
+                created_at: parse_ts_col(row, 8)?,
+                revoked_at: parse_opt_ts_col(row, 9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn revoke_oauth_token(
+        &self,
+        token_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE oauth_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![fmt_ts(now), token_id],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+fn is_safe_oauth_redirect_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    if trimmed.starts_with("https://") {
+        return true;
+    }
+    for prefix in [
+        "http://localhost:",
+        "http://localhost/",
+        "http://127.0.0.1:",
+        "http://127.0.0.1/",
+        "http://[::1]:",
+        "http://[::1]/",
+    ] {
+        if trimmed.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 // -----------------------------------------------------------------------------
