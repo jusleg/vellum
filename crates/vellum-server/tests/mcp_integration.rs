@@ -10,7 +10,7 @@ use uuid::Uuid;
 use vellum_core::types::{BitDepth, DitherMode, RenderTarget, TokenScope};
 use vellum_render::Renderer;
 use vellum_server::cache::PngCache;
-use vellum_server::config::ServerConfig;
+use vellum_server::config::{AuthMode, ServerConfig};
 use vellum_server::metrics::{Metrics, metrics_router};
 use vellum_server::routes::app_router;
 use vellum_server::state::AppState;
@@ -58,6 +58,8 @@ async fn spawn_mcp_server() -> McpTestHarness {
         allow_device_setup: false,
         low_battery_volts: 3.45,
         critical_battery_volts: 3.30,
+        auth_mode: AuthMode::None,
+        oidc: None,
         weather: None,
     };
 

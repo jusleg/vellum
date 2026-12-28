@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Webhook &amp; MCP Tokens</h1>
+    <p>Tokens are stored exclusively as SHA-256 hashes (<code>INV-SEC-01</code>). Plaintext secrets are displayed once at creation.</p>
+  </div>
+</div>
+
+{% if let Some(tok) = created_token %}
+<div class="secret-box" data-testid="created-token-box">
+  <strong>New bearer token (shown once — save it in your password manager or MCP client):</strong>
+  <code data-testid="created-token-value">{{ tok }}</code>
+</div>
+{% endif %}
+
+<section class="panel">
+  <h2>Create Scoped Token</h2>
+  <form method="post" action="/ui/tokens" class="form-grid" data-testid="form-create-token">
+    <label>Token Name
+      <input type="text" name="name" placeholder="home-agent-mcp" required data-testid="input-token-name">
+    </label>
+    <label>Scope
+      <select name="scope" data-testid="select-token-scope">
+        <option value="mcp">mcp (AI agent /mcp)</option>
+        <option value="webhook">webhook (scoped to 1 screen)</option>
+        <option value="admin">admin</option>
+      </select>
+    </label>
+    <label>Screen Slug (required for webhook scope)
+      <select name="screen_slug" data-testid="select-token-slug">
+        <option value="">— none —</option>
+        {% for s in screen_slugs %}
+        <option value="{{ s }}">{{ s }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="primary" data-testid="btn-create-token">Create Token</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Issued Tokens</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Scope</th>
+        <th>Screen Slug</th>
+        <th>Created</th>
+        <th>Last Used</th>
+        <th>Status / Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if tokens.is_empty() %}
+      <tr><td colspan="6" class="mono" style="color:var(--muted)">No tokens issued yet.</td></tr>
+      {% else %}
+        {% for t in tokens %}
+        <tr data-testid="token-row-{{ t.name }}">
+          <td><strong>{{ t.name }}</strong></td>
+          <td><span class="pill dark">{{ t.scope }}</span></td>
+          <td class="mono">{{ t.screen_slug }}</td>
+          <td class="mono">{{ t.created_at }}</td>
+          <td class="mono">{{ t.last_used }}</td>
+          <td>
+            {% if t.revoked %}
+              <span class="pill">revoked</span>
+            {% else %}
+              <form method="post" action="/ui/tokens/{{ t.id }}/revoke" style="margin:0">
+                <button type="submit" class="danger" data-testid="btn-revoke-{{ t.name }}">Revoke</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

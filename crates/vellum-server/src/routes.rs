@@ -25,7 +25,9 @@ use vellum_store::{
 use crate::cache::CacheReadError;
 use crate::mcp::mcp_router;
 use crate::metrics::{DeviceLabels, WebhookLabels};
+use crate::oidc::oidc_router;
 use crate::state::AppState;
+use crate::ui::ui_router;
 
 /// Main public/LAN HTTP router (does NOT serve `/metrics`, which runs on its own listener).
 pub fn app_router(state: Arc<AppState>) -> Router {
@@ -41,6 +43,8 @@ pub fn app_router(state: Arc<AppState>) -> Router {
         .route("/screens/{filename}", get(handle_screen_png))
         .merge(webhook_route)
         .merge(mcp_router())
+        .merge(oidc_router())
+        .merge(ui_router())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

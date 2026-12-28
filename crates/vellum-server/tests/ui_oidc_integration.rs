@@ -1,0 +1,581 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Form, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use rsa::RsaPrivateKey;
+use rsa::pkcs1::EncodeRsaPrivateKey;
+use rsa::traits::PublicKeyParts;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+use vellum_render::Renderer;
+use vellum_server::cache::PngCache;
+use vellum_server::config::{AuthMode, OidcConfig, ServerConfig};
+use vellum_server::metrics::Metrics;
+use vellum_server::oidc::pkce_s256_challenge;
+use vellum_server::routes::app_router;
+use vellum_server::state::AppState;
+use vellum_store::Store;
+
+struct MockCode {
+    nonce: String,
+    code_challenge: String,
+    groups: Vec<String>,
+    override_nonce: Option<String>,
+}
+
+struct MockIdpState {
+    issuer: String,
+    kid: String,
+    n_b64: String,
+    e_b64: String,
+    priv_pem: String,
+    codes: Mutex<HashMap<String, MockCode>>,
+    next_groups: Mutex<Vec<String>>,
+    next_bad_nonce: Mutex<Option<String>>,
+}
+
+async fn spawn_mock_idp() -> (String, Arc<MockIdpState>, tokio::task::JoinHandle<()>) {
+    let mut rng = rand::rng();
+    // rsa 0.9 uses rand_core 0.6; generate deterministic-free key via rsa::rand_core::OsRng
+    let _ = &mut rng;
+    let priv_key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+    let n_b64 = URL_SAFE_NO_PAD.encode(priv_key.n().to_bytes_be());
+    let e_b64 = URL_SAFE_NO_PAD.encode(priv_key.e().to_bytes_be());
+    let priv_pem = priv_key
+        .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+        .unwrap()
+        .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+
+    let state = Arc::new(MockIdpState {
+        issuer: issuer.clone(),
+        kid: "test-key-1".to_owned(),
+        n_b64,
+        e_b64,
+        priv_pem,
+        codes: Mutex::new(HashMap::new()),
+        next_groups: Mutex::new(vec!["admins".to_owned()]),
+        next_bad_nonce: Mutex::new(None),
+    });
+
+    let app = Router::new()
+        .route("/.well-known/openid-configuration", get(idp_discovery))
+        .route("/jwks.json", get(idp_jwks))
+        .route("/token", post(idp_token))
+        .with_state(Arc::clone(&state));
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    (issuer, state, handle)
+}
+
+async fn idp_discovery(State(s): State<Arc<MockIdpState>>) -> Json<Value> {
+    Json(json!({
+        "issuer": s.issuer,
+        "authorization_endpoint": format!("{}/authorize", s.issuer),
+        "token_endpoint": format!("{}/token", s.issuer),
+        "jwks_uri": format!("{}/jwks.json", s.issuer),
+    }))
+}
+
+async fn idp_jwks(State(s): State<Arc<MockIdpState>>) -> Json<Value> {
+    Json(json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": s.kid,
+            "n": s.n_b64,
+            "e": s.e_b64
+        }]
+    }))
+}
+
+async fn idp_token(
+    State(s): State<Arc<MockIdpState>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    let Some(code) = form.get("code") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing_code" })),
+        );
+    };
+    let Some(verifier) = form.get("code_verifier") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing_verifier" })),
+        );
+    };
+    let Some(client_id) = form.get("client_id") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing_client_id" })),
+        );
+    };
+
+    let entry = s.codes.lock().unwrap().remove(code);
+    let Some(entry) = entry else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        );
+    };
+
+    // Enforce PKCE S256 on the IdP side too!
+    if pkce_s256_challenge(verifier) != entry.code_challenge {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_pkce_verifier" })),
+        );
+    }
+
+    let now = Utc::now().timestamp();
+    let nonce = entry.override_nonce.unwrap_or(entry.nonce);
+    let claims = json!({
+        "iss": s.issuer,
+        "sub": "user-42",
+        "aud": client_id,
+        "exp": now + 300,
+        "iat": now,
+        "nonce": nonce,
+        "email": "admin@example.com",
+        "name": "Alex Admin",
+        "groups": entry.groups,
+    });
+
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(s.kid.clone());
+    let key = EncodingKey::from_rsa_pem(s.priv_pem.as_bytes()).unwrap();
+    let id_token = encode(&header, &claims, &key).unwrap();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": "mock-access-token",
+            "token_type": "Bearer",
+            "id_token": id_token
+        })),
+    )
+}
+
+struct UiTestServer {
+    base_url: String,
+    state: Arc<AppState>,
+    temp_dir: PathBuf,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for UiTestServer {
+    fn drop(&mut self) {
+        self._handle.abort();
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+async fn spawn_ui_server(auth_mode: AuthMode, oidc: Option<OidcConfig>) -> UiTestServer {
+    let temp_dir = std::env::temp_dir().join(format!("vellum-ui-it-{}", Uuid::new_v4()));
+    let screens_dir = temp_dir.join("screens");
+    std::fs::create_dir_all(&screens_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        metrics_bind_addr: "127.0.0.1:0".parse().unwrap(),
+        public_base_url: base_url.clone(),
+        device_base_url: base_url.clone(),
+        data_dir: temp_dir.clone(),
+        timezone: "UTC".to_owned(),
+        allow_device_setup: false,
+        low_battery_volts: 3.45,
+        critical_battery_volts: 3.30,
+        auth_mode,
+        oidc,
+        weather: None,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let cache = PngCache::new(&screens_dir).unwrap();
+    let renderer = Renderer::new();
+    let metrics = Arc::new(Metrics::new());
+    let state = Arc::new(AppState::new(config, store, renderer, cache, metrics));
+    state.seed_default_screens_if_empty(Utc::now()).unwrap();
+
+    let app = app_router(Arc::clone(&state));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    UiTestServer {
+        base_url,
+        state,
+        temp_dir,
+        _handle: handle,
+    }
+}
+
+fn no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+fn parse_query_params(location: &str) -> HashMap<String, String> {
+    let url = reqwest::Url::parse(location).unwrap();
+    url.query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
+    let (issuer, idp, idp_handle) = spawn_mock_idp().await;
+    let srv = spawn_ui_server(
+        AuthMode::Oidc,
+        Some(OidcConfig {
+            issuer_url: issuer.clone(),
+            client_id: "vellum-client".to_owned(),
+            client_secret: Some("vellum-secret".to_owned()),
+            allowed_groups: vec!["admins".to_owned()],
+        }),
+    )
+    .await;
+    let client = no_redirect_client();
+
+    // 1. Unauthenticated GET / redirects to /auth/login
+    let r = client
+        .get(format!("{}/", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert!(
+        r.headers()["location"]
+            .to_str()
+            .unwrap()
+            .starts_with("/auth/login")
+    );
+
+    // Unauthenticated POST mutation rejected with 401
+    let r = client
+        .post(format!("{}/ui/tokens", srv.base_url))
+        .form(&[("name", "x"), ("scope", "mcp")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. GET /auth/login redirects to IdP with PKCE S256 + state + nonce
+    let r = client
+        .get(format!("{}/auth/login", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let auth_loc = r.headers()["location"].to_str().unwrap().to_owned();
+    let params = parse_query_params(&auth_loc);
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    let state_param = params["state"].clone();
+    let nonce_param = params["nonce"].clone();
+    let challenge = params["code_challenge"].clone();
+
+    // Mint auth code at mock IdP
+    let code = "auth-code-ok".to_owned();
+    idp.codes.lock().unwrap().insert(
+        code.clone(),
+        MockCode {
+            nonce: nonce_param,
+            code_challenge: challenge,
+            groups: idp.next_groups.lock().unwrap().clone(),
+            override_nonce: idp.next_bad_nonce.lock().unwrap().clone(),
+        },
+    );
+
+    // 3. Callback exchanges code + PKCE verifier, validates RS256 ID token + groups, sets cookie
+    let cb = client
+        .get(format!(
+            "{}/auth/callback?code={code}&state={state_param}",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::FOUND);
+    let set_cookie = cb.headers()["set-cookie"].to_str().unwrap().to_owned();
+    assert!(set_cookie.contains("vellum_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+
+    // 4. Replay of the same state MUST be rejected with 403 (`INV-SEC-03`)
+    let replay = client
+        .get(format!(
+            "{}/auth/callback?code={code}&state={state_param}",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+    // 5. Authenticated GET / returns 200 with admin's name and NO dev-mode bypass banner
+    let dash = client
+        .get(format!("{}/", srv.base_url))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), StatusCode::OK);
+    let html = dash.text().await.unwrap();
+    assert!(html.contains("Alex Admin"));
+    assert!(!html.contains("VELLUM_AUTH_MODE=none"));
+
+    // Cross-site POST blocked with 403
+    let csrf = client
+        .post(format!("{}/ui/alerts", srv.base_url))
+        .header("cookie", &cookie_pair)
+        .header("sec-fetch-site", "cross-site")
+        .form(&[
+            ("key", "x"),
+            ("title", "x"),
+            ("message", "x"),
+            ("severity", "warn"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+    // 6. Logout revokes session -> GET / redirects back to /auth/login
+    let out = client
+        .post(format!("{}/auth/logout", srv.base_url))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::FOUND);
+    let after_out = client
+        .get(format!("{}/", srv.base_url))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_out.status(), StatusCode::SEE_OTHER);
+
+    // 7. Nonce mismatch rejected with 403 (`INV-SEC-03`)
+    let r2 = client
+        .get(format!("{}/auth/login", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    let p2 = parse_query_params(r2.headers()["location"].to_str().unwrap());
+    idp.codes.lock().unwrap().insert(
+        "code-bad-nonce".to_owned(),
+        MockCode {
+            nonce: p2["nonce"].clone(),
+            code_challenge: p2["code_challenge"].clone(),
+            groups: vec!["admins".to_owned()],
+            override_nonce: Some("wrong-nonce".to_owned()),
+        },
+    );
+    let bad_nonce = client
+        .get(format!(
+            "{}/auth/callback?code=code-bad-nonce&state={}",
+            srv.base_url, p2["state"]
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_nonce.status(), StatusCode::FORBIDDEN);
+    assert!(bad_nonce.headers().get("set-cookie").is_none());
+
+    // 8. Disallowed OIDC group rejected with 403 and zero session issued (`INV-SEC-03`)
+    let r3 = client
+        .get(format!("{}/auth/login", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    let p3 = parse_query_params(r3.headers()["location"].to_str().unwrap());
+    idp.codes.lock().unwrap().insert(
+        "code-wrong-group".to_owned(),
+        MockCode {
+            nonce: p3["nonce"].clone(),
+            code_challenge: p3["code_challenge"].clone(),
+            groups: vec!["viewers".to_owned()],
+            override_nonce: None,
+        },
+    );
+    let bad_group = client
+        .get(format!(
+            "{}/auth/callback?code=code-wrong-group&state={}",
+            srv.base_url, p3["state"]
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_group.status(), StatusCode::FORBIDDEN);
+    assert!(bad_group.headers().get("set-cookie").is_none());
+
+    idp_handle.abort();
+}
+
+#[tokio::test]
+async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
+    let srv = spawn_ui_server(AuthMode::None, None).await;
+    let client = reqwest::Client::new();
+
+    // Embedded static CSS + HTMX served from binary
+    let css = client
+        .get(format!("{}/static/style.css", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css.status(), StatusCode::OK);
+    let htmx = client
+        .get(format!("{}/static/htmx.min.js", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(htmx.status(), StatusCode::OK);
+
+    // Overview shows dev-mode banner + 3 seeded screens
+    let overview = client
+        .get(format!("{}/", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(overview.contains("VELLUM_AUTH_MODE=none"));
+    assert!(overview.contains("Homelab Command Center"));
+    assert!(overview.contains("Local Weather"));
+
+    // Pin alert & clear alert through UI forms
+    let pinned = client
+        .post(format!("{}/ui/alerts", srv.base_url))
+        .form(&[
+            ("key", "ui:test"),
+            ("title", "UI Test Alert"),
+            ("message", "Checking banner"),
+            ("severity", "critical"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(pinned.contains("UI Test Alert"));
+
+    let cleared = client
+        .post(format!("{}/ui/alerts/ui%3Atest/clear", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(cleared.contains("No active alert pins"));
+
+    // Register device -> plaintext API key shown once
+    let dev_html = client
+        .post(format!("{}/ui/devices", srv.base_url))
+        .form(&[
+            ("name", "Studio OG"),
+            ("mac", "AA:BB:CC:DD:EE:42"),
+            ("width", "800"),
+            ("height", "480"),
+            ("bit_depth", "1"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dev_html.contains("Studio OG"));
+    assert!(dev_html.contains("Device API key"));
+
+    // Create & revoke MCP token
+    let tok_html = client
+        .post(format!("{}/ui/tokens", srv.base_url))
+        .form(&[("name", "my-agent"), ("scope", "mcp"), ("screen_slug", "")])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(tok_html.contains("New bearer token"));
+    let tokens = srv.state.store.list_tokens().unwrap();
+    assert_eq!(tokens.len(), 1);
+    let revoke_html = client
+        .post(format!(
+            "{}/ui/tokens/{}/revoke",
+            srv.base_url, tokens[0].id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(revoke_html.contains("revoked"));
+
+    // Screen detail page & 1-click rollback
+    let now = Utc::now();
+    srv.state
+        .store
+        .push_screen_data(
+            "homelab-command",
+            r#"{"headline":"SECOND REV"}"#,
+            vellum_core::types::RevisionAuthor::Mcp,
+            Some("rev 2".to_owned()),
+            now,
+        )
+        .unwrap();
+    let detail = client
+        .get(format!("{}/ui/screens/homelab-command", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(detail.contains("Rollback to #1"));
+
+    let rolled = client
+        .post(format!(
+            "{}/ui/screens/homelab-command/rollback/1",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(rolled.contains("rev #3"));
+}

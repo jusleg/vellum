@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Devices, Health &amp; Playlists</h1>
+    <p>Monitor battery voltage &amp; Wi-Fi RSSI telemetry, register TRMNL devices, and configure playlist rotation &amp; quiet hours.</p>
+  </div>
+</div>
+
+{% if let Some(key) = created_device_key %}
+<div class="secret-box" data-testid="created-device-key">
+  <strong>Device API key (shown once — copy into your TRMNL device setup):</strong>
+  <code>{{ key }}</code>
+</div>
+{% endif %}
+
+<section class="panel">
+  <h2>Register Device</h2>
+  <form method="post" action="/ui/devices" class="form-grid" data-testid="form-register-device">
+    <label>Device Name
+      <input type="text" name="name" placeholder="Living Room TRMNL" required data-testid="input-device-name">
+    </label>
+    <label>MAC Address
+      <input type="text" name="mac" placeholder="AA:BB:CC:DD:EE:FF" required data-testid="input-device-mac">
+    </label>
+    <label>Width (px)
+      <input type="number" name="width" value="800" min="64" max="4096">
+    </label>
+    <label>Height (px)
+      <input type="number" name="height" value="480" min="64" max="4096">
+    </label>
+    <label>Bit Depth
+      <select name="bit_depth">
+        <option value="1" selected>1-bit (OG)</option>
+        <option value="2">2-bit (4-level)</option>
+      </select>
+    </label>
+    <label>Timezone (IANA, optional)
+      <input type="text" name="timezone" placeholder="UTC">
+    </label>
+    <button type="submit" class="primary" data-testid="btn-register-device">Register Device</button>
+  </form>
+</section>
+
+{% if devices.is_empty() %}
+<section class="panel">
+  <p class="mono" style="margin:0;color:var(--muted)">No devices registered yet. Register a device above or enable VELLUM_ALLOW_DEVICE_SETUP=true.</p>
+</section>
+{% else %}
+  {% for dev in devices %}
+  <section class="panel" data-testid="device-panel-{{ dev.mac }}">
+    <div class="page-header" style="margin-bottom:12px">
+      <div>
+        <h2 style="margin:0">{{ dev.name }}</h2>
+        <div class="card-meta">
+          <span class="pill dark">{{ dev.friendly_id }}</span>
+          <span>MAC: {{ dev.mac }}</span>
+          <span>{{ dev.width }}×{{ dev.height }} ({{ dev.bit_depth }}-bit)</span>
+          <span>TZ: {{ dev.timezone }}</span>
+          <span>Last wake: {{ dev.last_seen }}</span>
+        </div>
+      </div>
+      <div class="card-meta">
+        <span class="pill">Battery: {{ dev.latest_battery }}</span>
+        <span class="pill">RSSI: {{ dev.latest_rssi }}</span>
+        <span class="pill">FW: {{ dev.latest_fw }}</span>
+      </div>
+    </div>
+
+    <div class="spark-grid">
+      <div class="spark-box">
+        <div class="mono" style="font-size:11px;color:var(--muted);margin-bottom:4px">BATTERY VOLTAGE TREND ({{ dev.telemetry_count }} samples)</div>
+        {% if !dev.battery_points.is_empty() %}
+        <svg viewBox="0 0 240 54" preserveAspectRatio="none" aria-label="Battery sparkline">
+          <polyline fill="none" stroke="#111111" stroke-width="2" points="{{ dev.battery_points }}" />
+        </svg>
+        {% else %}
+        <div class="mono" style="font-size:11px;color:var(--muted);padding:16px 0">No telemetry samples yet</div>
+        {% endif %}
+      </div>
+      <div class="spark-box">
+        <div class="mono" style="font-size:11px;color:var(--muted);margin-bottom:4px">WI-FI RSSI TREND (dBm)</div>
+        {% if !dev.rssi_points.is_empty() %}
+        <svg viewBox="0 0 240 54" preserveAspectRatio="none" aria-label="RSSI sparkline">
+          <polyline fill="none" stroke="#111111" stroke-width="2" points="{{ dev.rssi_points }}" />
+        </svg>
+        {% else %}
+        <div class="mono" style="font-size:11px;color:var(--muted);padding:16px 0">No telemetry samples yet</div>
+        {% endif %}
+      </div>
+    </div>
+
+    <form method="post" action="/ui/devices/{{ dev.id }}/playlist" data-testid="form-playlist-{{ dev.mac }}">
+      <h3 style="margin:14px 0 8px;font-size:14px">Playlist &amp; Quiet-Hours Schedule (cursor #{{ dev.cursor_index }})</h3>
+      <div class="form-grid" style="margin-bottom:14px">
+        <label>Default Refresh (secs)
+          <input type="number" name="default_refresh_secs" value="{{ dev.default_refresh_secs }}" min="60" max="86400">
+        </label>
+        <label>Quiet Start Hour (0–23)
+          <input type="number" name="quiet_start_hour" value="{{ dev.quiet_start_str }}" min="0" max="23" placeholder="off">
+        </label>
+        <label>Quiet End Hour (0–23)
+          <input type="number" name="quiet_end_hour" value="{{ dev.quiet_end_str }}" min="0" max="23" placeholder="off">
+        </label>
+        <label>Quiet Refresh (secs)
+          <input type="number" name="quiet_refresh_secs" value="{{ dev.quiet_refresh_secs }}" min="60" max="86400">
+        </label>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Include</th>
+            <th>Screen</th>
+            <th>Order</th>
+            <th>Start Hr</th>
+            <th>End Hr</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in dev.playlist_rows %}
+          <tr>
+            <td>
+              <input type="checkbox" name="enabled_{{ row.screen_id }}" value="1" {% if row.enabled %}checked{% endif %} data-testid="chk-screen-{{ row.slug }}">
+            </td>
+            <td><strong>{{ row.title }}</strong> <span class="mono" style="color:var(--muted)">({{ row.slug }})</span></td>
+            <td><input type="number" name="pos_{{ row.screen_id }}" value="{{ row.position }}" style="width:70px"></td>
+            <td><input type="number" name="start_{{ row.screen_id }}" value="{{ row.start_str }}" min="0" max="23" placeholder="any" style="width:76px"></td>
+            <td><input type="number" name="end_{{ row.screen_id }}" value="{{ row.end_str }}" min="0" max="23" placeholder="any" style="width:76px"></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <div class="actions">
+        <button type="submit" class="primary" data-testid="btn-save-playlist-{{ dev.mac }}">Save Playlist &amp; Quiet Hours</button>
+      </div>
+    </form>
+  </section>
+  {% endfor %}
+{% endif %}
+{% endblock %}

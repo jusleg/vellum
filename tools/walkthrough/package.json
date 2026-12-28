@@ -1,0 +1,9 @@
+{
+  "name": "vellum-ui-walkthrough",
+  "private": true,
+  "type": "module",
+  "description": "Isolated dev/CI-only Playwright UI and Pocket ID OIDC walkthrough recorder for Vellum (excluded from production builds).",
+  "dependencies": {
+    "playwright": "1.52.0"
+  }
+}

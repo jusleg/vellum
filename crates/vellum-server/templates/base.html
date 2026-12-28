@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }} · Vellum</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+  {% if auth_bypassed %}
+  <div class="dev-banner" data-testid="dev-auth-banner">
+    DEV MODE: VELLUM_AUTH_MODE=none — Admin OIDC authentication is bypassed. Do not expose outside localhost.
+  </div>
+  {% endif %}
+
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-title">Vellum</span>
+      <span class="brand-sub">TRMNL BYOS · MCP-first</span>
+    </a>
+
+    <nav class="nav" aria-label="Primary">
+      <a href="/" class="{% if active_nav == "screens" %}active{% endif %}" data-testid="nav-screens">Screens</a>
+      <a href="/ui/devices" class="{% if active_nav == "devices" %}active{% endif %}" data-testid="nav-devices">Devices &amp; Playlists</a>
+      <a href="/ui/tokens" class="{% if active_nav == "tokens" %}active{% endif %}" data-testid="nav-tokens">Tokens</a>
+    </nav>
+
+    <div class="user-bar">
+      <span data-testid="admin-user">{{ user_name }}</span>
+      {% if !auth_bypassed %}
+      <form method="post" action="/auth/logout" style="margin:0">
+        <button type="submit" data-testid="btn-logout">Sign out</button>
+      </form>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="container">
+    {% if let Some(msg) = flash_ok %}
+    <div class="flash" data-testid="flash-ok">{{ msg }}</div>
+    {% endif %}
+    {% if let Some(msg) = flash_err %}
+    <div class="flash error" data-testid="flash-err">{{ msg }}</div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

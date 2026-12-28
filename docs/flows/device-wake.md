@@ -24,8 +24,8 @@ sequenceDiagram
             Srv->>Store: Persist PNG to cache dir & insert screen_renders cache row
         end
         Srv-->>Dev: 200 OK { image_url (VELLUM_DEVICE_BASE_URL), filename, refresh_rate, update_firmware: false, reset_firmware: false } [INV-FW-01]
-        Dev->>Srv: GET /screens/<sha256>.png
-        Srv->>Srv: Validate ^[a-f0-9]{16,64}\.png$ [INV-SEC-02]
+        Dev->>Srv: GET /screens/sha256.png
+        Srv->>Srv: Validate lowercase hex 16..64 .png filename (INV-SEC-02)
         Srv-->>Dev: 200 OK image/png (Cache-Control: immutable)
     end
 ```

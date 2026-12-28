@@ -27,6 +27,6 @@ sequenceDiagram
         Srv-->>Br: 403 Forbidden (no session issued)
     else Allowed
         Srv->>Store: Insert oidc_sessions row (hashed session token, expires_at)
-        Srv-->>Br: 302 / with HttpOnly; Secure; SameSite=Lax cookie
+        Srv-->>Br: 302 / with HttpOnly, Secure, SameSite=Lax cookie
     end
 ```

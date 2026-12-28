@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Screens &amp; Live E-Ink Gallery</h1>
+    <p>Inspect rendered e-ink outputs, clear or pin urgent alerts, roll back revisions, or delete screens. Author new screens via <code>/mcp</code>.</p>
+  </div>
+</div>
+
+<section class="alerts-banner" data-testid="alerts-section">
+  <div class="alerts-banner-head">
+    <div>
+      <strong>Active Alerts</strong>
+      <span class="pill {% if !alerts.is_empty() %}critical{% endif %}" data-testid="active-alerts-count">{{ alerts.len() }} active</span>
+    </div>
+    <details>
+      <summary data-testid="toggle-pin-alert">+ Pin Alert</summary>
+      <form method="post" action="/ui/alerts" class="form-grid" style="margin-top:12px" data-testid="form-pin-alert">
+        <label>Key
+          <input type="text" name="key" placeholder="manual:notice" required data-testid="input-alert-key">
+        </label>
+        <label>Title
+          <input type="text" name="title" placeholder="Maintenance" required data-testid="input-alert-title">
+        </label>
+        <label>Message
+          <input type="text" name="message" placeholder="Brief alert message" required data-testid="input-alert-message">
+        </label>
+        <label>Severity
+          <select name="severity" data-testid="select-alert-severity">
+            <option value="warn">warn</option>
+            <option value="critical">critical</option>
+          </select>
+        </label>
+        <label>TTL (minutes, optional)
+          <input type="number" name="ttl_minutes" min="1" placeholder="60">
+        </label>
+        <button type="submit" class="primary" data-testid="btn-pin-alert">Pin Alert</button>
+      </form>
+    </details>
+  </div>
+
+  {% if alerts.is_empty() %}
+    <p class="mono" style="margin:10px 0 0;color:var(--muted)">No active alert pins — devices follow normal playlist rotation.</p>
+  {% else %}
+    {% for alert in alerts %}
+    <div class="alert-row" data-testid="alert-item-{{ alert.key }}">
+      <div>
+        <span class="pill {{ alert.severity }}">{{ alert.severity }}</span>
+        <strong>{{ alert.title }}</strong>
+        <span class="mono" style="color:var(--muted)">({{ alert.key }})</span>
+        <div style="margin-top:4px">{{ alert.message }}</div>
+      </div>
+      <form method="post" action="/ui/alerts/{{ alert.key_encoded }}/clear" style="margin:0">
+        <button type="submit" data-testid="btn-clear-alert-{{ alert.key }}">Clear Alert</button>
+      </form>
+    </div>
+    {% endfor %}
+  {% endif %}
+</section>
+
+<section class="grid-screens" data-testid="screens-gallery">
+  {% for s in screens %}
+  <article class="card" data-testid="screen-card-{{ s.slug }}">
+    <div class="eink-frame">
+      {% if let Some(url) = s.preview_url %}
+        <img src="{{ url }}" alt="{{ s.title }} e-ink preview" loading="lazy">
+      {% else %}
+        <div class="mono" style="padding:48px 16px;color:var(--muted)">Not rendered yet</div>
+      {% endif %}
+    </div>
+    <div class="card-body">
+      <h2 class="card-title">{{ s.title }}</h2>
+      <div class="card-meta">
+        <span class="pill dark">{{ s.kind }}</span>
+        <span>slug: <strong>{{ s.slug }}</strong></span>
+        <span>rev #{{ s.current_revision }}</span>
+        {% if s.auto_alert %}<span class="pill warn">auto-alert</span>{% endif %}
+      </div>
+      <div class="actions">
+        <a class="btn primary" href="/ui/screens/{{ s.slug }}" data-testid="link-screen-{{ s.slug }}">Inspect &amp; Revisions</a>
+        <form method="post" action="/ui/screens/{{ s.slug }}/render" style="margin:0">
+          <button type="submit" data-testid="btn-render-{{ s.slug }}">Render</button>
+        </form>
+        <form method="post" action="/ui/screens/{{ s.slug }}/delete" style="margin:0">
+          <button type="submit" class="danger" data-testid="btn-delete-{{ s.slug }}">Delete</button>
+        </form>
+      </div>
+    </div>
+  </article>
+  {% endfor %}
+</section>
+{% endblock %}
