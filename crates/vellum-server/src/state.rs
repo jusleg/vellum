@@ -13,6 +13,7 @@ use vellum_store::{Store, UpsertScreenInput};
 use crate::cache::PngCache;
 use crate::config::ServerConfig;
 use crate::metrics::{Metrics, RenderLabels};
+use crate::oidc::OidcRuntime;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,6 +22,7 @@ pub struct AppState {
     pub renderer: Renderer,
     pub cache: PngCache,
     pub metrics: Arc<Metrics>,
+    pub oidc: OidcRuntime,
 }
 
 impl AppState {
@@ -37,6 +39,7 @@ impl AppState {
             renderer,
             cache,
             metrics,
+            oidc: OidcRuntime::new(),
         }
     }
 

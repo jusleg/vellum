@@ -10,7 +10,7 @@ use vellum_core::types::{AlertSeverity, TokenScope};
 use vellum_core::{DAYS_MASK_ALL, MAX_WEBHOOK_BYTES};
 use vellum_render::Renderer;
 use vellum_server::cache::PngCache;
-use vellum_server::config::ServerConfig;
+use vellum_server::config::{AuthMode, ServerConfig};
 use vellum_server::metrics::{Metrics, metrics_router};
 use vellum_server::routes::app_router;
 use vellum_server::state::AppState;
@@ -59,6 +59,8 @@ async fn spawn_test_server(allow_device_setup: bool) -> TestHarness {
         allow_device_setup,
         low_battery_volts: 3.45,
         critical_battery_volts: 3.30,
+        auth_mode: AuthMode::None,
+        oidc: None,
         weather: None,
     };
 

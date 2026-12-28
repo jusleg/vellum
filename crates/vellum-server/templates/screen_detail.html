@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>{{ screen.title }}</h1>
+    <p class="mono">slug: {{ screen.slug }} · kind: {{ screen.kind }} · dither: {{ screen.dither }} · {{ screen.bit_depth }}-bit · rev #{{ screen.current_revision }}</p>
+  </div>
+  <div class="actions" style="margin:0">
+    <a class="btn" href="/">← All Screens</a>
+    <form method="post" action="/ui/screens/{{ screen.slug }}/render" style="margin:0">
+      <button type="submit" class="primary" data-testid="btn-rerender">Re-render Preview</button>
+    </form>
+  </div>
+</div>
+
+<section class="panel">
+  <h2>Live E-Ink Preview (800×480)</h2>
+  <div class="eink-frame large" style="border:1px solid var(--border-soft)">
+    {% if let Some(url) = preview_url %}
+      <img src="{{ url }}" alt="{{ screen.title }} preview" data-testid="screen-detail-preview">
+    {% else %}
+      <div class="mono" style="padding:48px 16px;color:var(--muted)">Not rendered yet</div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel" data-testid="revisions-panel">
+  <h2>Revision History (1-Click Non-Destructive Rollback)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Rev</th>
+        <th>Author</th>
+        <th>Note</th>
+        <th>Created</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for rev in revisions %}
+      <tr data-testid="revision-row-{{ rev.revision }}">
+        <td class="mono"><strong>#{{ rev.revision }}</strong></td>
+        <td><span class="pill">{{ rev.author }}</span></td>
+        <td>{{ rev.note }}</td>
+        <td class="mono">{{ rev.created_at }}</td>
+        <td>
+          {% if rev.revision == screen.current_revision %}
+            <span class="pill dark">current</span>
+          {% else %}
+            <form method="post" action="/ui/screens/{{ screen.slug }}/rollback/{{ rev.revision }}" style="margin:0">
+              <button type="submit" data-testid="btn-rollback-{{ rev.revision }}">Rollback to #{{ rev.revision }}</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h2>Current Definition &amp; Data (Read-Only · Edit via MCP)</h2>
+  <details open>
+    <summary>Definition JSON</summary>
+    <pre class="code-view">{{ screen.definition_json }}</pre>
+  </details>
+  <details style="margin-top:12px">
+    <summary>Data JSON</summary>
+    <pre class="code-view">{{ screen.data_json }}</pre>
+  </details>
+</section>
+{% endblock %}

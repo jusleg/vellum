@@ -3,6 +3,20 @@ use std::path::PathBuf;
 
 use vellum_core::{DEFAULT_CRITICAL_BATTERY_VOLTS, DEFAULT_LOW_BATTERY_VOLTS};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    Oidc,
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct OidcConfig {
+    pub issuer_url: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub allowed_groups: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WeatherConfig {
     pub latitude: f64,
@@ -22,6 +36,8 @@ pub struct ServerConfig {
     pub allow_device_setup: bool,
     pub low_battery_volts: f64,
     pub critical_battery_volts: f64,
+    pub auth_mode: AuthMode,
+    pub oidc: Option<OidcConfig>,
     pub weather: Option<WeatherConfig>,
 }
 
@@ -45,6 +61,53 @@ impl ServerConfig {
             "VELLUM_CRITICAL_BATTERY_VOLTS",
             DEFAULT_CRITICAL_BATTERY_VOLTS,
         );
+
+        let auth_mode = match env_or("VELLUM_AUTH_MODE", "oidc")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "none" => AuthMode::None,
+            "oidc" => AuthMode::Oidc,
+            other => anyhow::bail!("invalid VELLUM_AUTH_MODE '{other}': expected 'oidc' or 'none'"),
+        };
+
+        let oidc = if auth_mode == AuthMode::Oidc {
+            let issuer_url = std::env::var("OIDC_ISSUER_URL")
+                .ok()
+                .map(|v| trim_trailing_slash(&v))
+                .filter(|v| !v.is_empty());
+            let client_id = std::env::var("OIDC_CLIENT_ID")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            match (issuer_url, client_id) {
+                (Some(issuer_url), Some(client_id)) => {
+                    let client_secret = std::env::var("OIDC_CLIENT_SECRET")
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty());
+                    let allowed_groups = std::env::var("OIDC_ALLOWED_GROUPS")
+                        .ok()
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(OidcConfig {
+                        issuer_url,
+                        client_id,
+                        client_secret,
+                        allowed_groups,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         let weather = match (
             std::env::var("WEATHER_LATITUDE")
@@ -77,6 +140,8 @@ impl ServerConfig {
             allow_device_setup,
             low_battery_volts,
             critical_battery_volts,
+            auth_mode,
+            oidc,
             weather,
         })
     }
@@ -87,6 +152,14 @@ impl ServerConfig {
 
     pub fn screens_dir(&self) -> PathBuf {
         self.data_dir.join("screens")
+    }
+
+    pub fn cookie_secure(&self) -> bool {
+        self.public_base_url.starts_with("https://")
+    }
+
+    pub fn oidc_callback_url(&self) -> String {
+        format!("{}/auth/callback", self.public_base_url)
     }
 }
 

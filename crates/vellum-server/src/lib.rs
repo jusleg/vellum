@@ -5,6 +5,8 @@ pub mod cache;
 pub mod config;
 pub mod mcp;
 pub mod metrics;
+pub mod oidc;
 pub mod routes;
 pub mod state;
+pub mod ui;
 pub mod weather;

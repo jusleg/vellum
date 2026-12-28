@@ -1,5 +1,6 @@
 /target
 /.artifacts
+/tools/walkthrough/node_modules
 **/*.rs.bk
 .env
 .env.*
