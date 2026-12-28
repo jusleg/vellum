@@ -334,9 +334,6 @@ async function run() {
     `## UI & OIDC Walkthrough Proof (\`${MODE}\`)`,
     '',
   ];
-  if (mp4File) {
-    lines.push('### End-to-End Recorded Video', '', `./${mp4File}`, '');
-  }
   lines.push(
     '### Step-by-Step Annotated Walkthrough',
     '',
@@ -345,6 +342,9 @@ async function run() {
   );
   for (const s of steps) {
     lines.push(`| #${s.stepNum} | ${s.label} | ${s.expected} | ![Step ${s.stepNum}](./${s.file}) |`);
+  }
+  if (mp4File) {
+    lines.push('', '### End-to-End Recorded Video', '', `<!-- Attached via gh --attach ${mp4File} -->`);
   }
   lines.push('');
 
