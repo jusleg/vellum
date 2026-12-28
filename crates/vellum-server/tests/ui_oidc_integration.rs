@@ -687,3 +687,243 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
         .unwrap();
     assert!(rolled.contains("rev #3"));
 }
+
+#[tokio::test]
+async fn device_settings_ui_switches_live_display_from_1bit_to_2bit() {
+    let srv = spawn_ui_server(AuthMode::None, None).await;
+    let client = reqwest::Client::new();
+    let no_redir = no_redirect_client();
+
+    // Register a 1-bit OG device and assign the homelab-command screen to its playlist
+    let now = Utc::now();
+    let reg = srv
+        .state
+        .store
+        .register_device(
+            vellum_store::RegisterDeviceInput::new("AA:BB:CC:DD:EE:99", "Desk OG"),
+            now,
+        )
+        .unwrap();
+    let screen = srv
+        .state
+        .store
+        .get_screen_by_slug("homelab-command")
+        .unwrap()
+        .unwrap();
+    srv.state
+        .store
+        .set_playlist(
+            &reg.device.id,
+            vellum_store::SetPlaylistInput {
+                items: vec![vellum_store::SetPlaylistItemInput {
+                    screen_id: screen.id,
+                    enabled: true,
+                    start_hour: None,
+                    end_hour: None,
+                    days_mask: vellum_core::DAYS_MASK_ALL,
+                }],
+                quiet_window: None,
+                quiet_refresh_secs: None,
+                default_refresh_secs: None,
+            },
+            now,
+        )
+        .unwrap();
+
+    // 1. Initial /api/display wake serves a 1-bit 800x480 grayscale PNG
+    let wake1: Value = client
+        .get(format!("{}/api/display", srv.base_url))
+        .header("Access-Token", &reg.api_key)
+        .header("ID", &reg.device.mac)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let filename1 = wake1["filename"].as_str().unwrap().to_owned();
+    let png1 = client
+        .get(wake1["image_url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&png1[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(u32::from_be_bytes(png1[16..20].try_into().unwrap()), 800);
+    assert_eq!(u32::from_be_bytes(png1[20..24].try_into().unwrap()), 480);
+    assert_eq!(png1[24], 1, "expected 1-bit PNG before toggle");
+    assert_eq!(png1[25], 0, "expected Grayscale color type");
+
+    // 2. Missing CSRF token on settings POST is rejected with 403
+    let missing_csrf = no_redir
+        .post(format!(
+            "{}/ui/devices/{}/settings",
+            srv.base_url, reg.device.id
+        ))
+        .form(&[
+            ("name", "Hacked"),
+            ("width", "800"),
+            ("height", "480"),
+            ("bit_depth", "2"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 3. Valid UI form switches device from 1-bit -> 2-bit, renames it, and sets timezone
+    let dev_page = client
+        .get(format!("{}/ui/devices", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf_tok = extract_csrf(&dev_page);
+    let updated_html = client
+        .post(format!(
+            "{}/ui/devices/{}/settings",
+            srv.base_url, reg.device.id
+        ))
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("name", "Desk 4-Gray"),
+            ("width", "800"),
+            ("height", "480"),
+            ("bit_depth", "2"),
+            ("timezone", "America/Toronto"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(updated_html.contains("Desk 4-Gray"));
+    assert!(updated_html.contains("800×480 (2-bit)"));
+    assert!(updated_html.contains("America/Toronto"));
+
+    let updated_dev = srv
+        .state
+        .store
+        .get_device_by_id(&reg.device.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_dev.name, "Desk 4-Gray");
+    assert_eq!(updated_dev.bit_depth, vellum_core::types::BitDepth::Two);
+    assert_eq!(updated_dev.timezone.as_deref(), Some("America/Toronto"));
+
+    // 4. Next /api/display wake serves a new filename & 2-bit grayscale PNG under TRMNL's 90 KB limit
+    let wake2: Value = client
+        .get(format!("{}/api/display", srv.base_url))
+        .header("Access-Token", &reg.api_key)
+        .header("ID", &reg.device.mac)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let filename2 = wake2["filename"].as_str().unwrap().to_owned();
+    assert_ne!(
+        filename1, filename2,
+        "switching 1-bit -> 2-bit must produce a new filename so TRMNL firmware repaints"
+    );
+    let png2 = client
+        .get(wake2["image_url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&png2[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(u32::from_be_bytes(png2[16..20].try_into().unwrap()), 800);
+    assert_eq!(u32::from_be_bytes(png2[20..24].try_into().unwrap()), 480);
+    assert_eq!(png2[24], 2, "expected 2-bit PNG after toggle");
+    assert_eq!(png2[25], 0, "expected Grayscale color type");
+    assert!(
+        png2.len() < 90_000,
+        "2-bit 800x480 PNG ({} bytes) must fit comfortably under TRMNL's 90 KB ceiling",
+        png2.len()
+    );
+
+    // 5. Invalid timezone & invalid bit depth fail without overwriting stored settings
+    let bad_tz = client
+        .post(format!(
+            "{}/ui/devices/{}/settings",
+            srv.base_url, reg.device.id
+        ))
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("name", "Should Not Save"),
+            ("width", "800"),
+            ("height", "480"),
+            ("bit_depth", "1"),
+            ("timezone", "Invalid/Zone"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(bad_tz.contains("invalid IANA timezone"));
+    let still_dev = srv
+        .state
+        .store
+        .get_device_by_id(&reg.device.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_dev.name, "Desk 4-Gray");
+    assert_eq!(still_dev.bit_depth, vellum_core::types::BitDepth::Two);
+
+    let bad_depth = client
+        .post(format!(
+            "{}/ui/devices/{}/settings",
+            srv.base_url, reg.device.id
+        ))
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("name", "Desk 4-Gray"),
+            ("width", "800"),
+            ("height", "480"),
+            ("bit_depth", "4"),
+            ("timezone", ""),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(bad_depth.contains("Bit depth must be 1"));
+
+    // 6. Blank timezone resets device back to server default (None)
+    let _ = client
+        .post(format!(
+            "{}/ui/devices/{}/settings",
+            srv.base_url, reg.device.id
+        ))
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("name", "Desk 4-Gray"),
+            ("width", "800"),
+            ("height", "480"),
+            ("bit_depth", "2"),
+            ("timezone", "   "),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let reset_dev = srv
+        .state
+        .store
+        .get_device_by_id(&reg.device.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset_dev.timezone, None);
+}

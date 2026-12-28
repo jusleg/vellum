@@ -15,8 +15,8 @@ pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use store::{
     BatteryTelemetryOutcome, DEFAULT_DEVICE_LOG_RING_SIZE, DeviceLogEntry, PlaylistWithItems,
     RegisterDeviceInput, RegisteredDevice, ScreenRenderRecord, SetPlaylistInput,
-    SetPlaylistItemInput, Store, TelemetryInput, UpsertAlertPinInput, UpsertScreenInput,
-    WakeResult, WebhookAlertAction, WebhookPushResult,
+    SetPlaylistItemInput, Store, TelemetryInput, UpdateDeviceSettingsInput, UpsertAlertPinInput,
+    UpsertScreenInput, WakeResult, WebhookAlertAction, WebhookPushResult,
 };
 pub use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 
