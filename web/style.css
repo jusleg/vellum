@@ -66,10 +66,9 @@ a { color: inherit; }
 
 .brand-text {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
   line-height: 1;
-  padding-top: 1px;
 }
 
 .brand-title {
