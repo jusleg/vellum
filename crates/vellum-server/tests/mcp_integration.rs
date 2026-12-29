@@ -811,31 +811,31 @@ async fn mcp_liquid_chart_refreshes_without_revising_the_template() {
     );
     assert_eq!(screen().current_revision, 1);
 
-    // Conditional greeting -> :wave: metric vector glyph, and source values containing
-    // Liquid braces stay literal (never evaluated on a second pass).
-    let greet_def = json!({
+    // Conditional Liquid branch + verify source values containing Liquid braces stay
+    // literal (never evaluated on a second pass).
+    let cond_def = json!({
         "sources": {"power": name},
-        "title": "Greeting",
+        "title": "Status",
         "body": {
             "type": "metric_banner",
-            "title": "Status",
+            "title": "State",
             "subtitle": "{{ power.note }}",
-            "value": "{% if power.text == 'hi' %}:wave:{% else %}{{ power.text }}{% endif %}"
+            "value": "{% if power.text == 'ok' %}ONLINE{% else %}{{ power.text | upcase }}{% endif %}"
         }
     });
     parse_tool_json(
         &h.call_tool(
             "vellum_push_source",
-            json!({"name": name, "data": {"watts": [1, 4], "text": "hi", "note": "{{ power.text }}"}}),
+            json!({"name": name, "data": {"watts": [1, 4], "text": "ok", "note": "{{ power.text }}"}}),
         )
         .await,
     );
-    let wave_preview = h
+    let cond_preview = h
         .call_tool(
             "vellum_preview_screen",
-            json!({"kind": "dsl", "definition": greet_def}),
+            json!({"kind": "dsl", "definition": cond_def}),
         )
         .await;
-    assert_ne!(wave_preview["isError"], Value::Bool(true));
-    assert_eq!(parse_tool_json(&wave_preview)["dry_run"], true);
+    assert_ne!(cond_preview["isError"], Value::Bool(true));
+    assert_eq!(parse_tool_json(&cond_preview)["dry_run"], true);
 }
