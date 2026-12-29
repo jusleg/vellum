@@ -4,7 +4,7 @@
 <div class="page-header">
   <div>
     <h1>Webhook &amp; MCP Tokens</h1>
-    <p>Tokens are stored exclusively as SHA-256 hashes (<code>INV-SEC-01</code>). Plaintext secrets are displayed once at creation.</p>
+    <p>Tokens are stored exclusively as SHA-256 hashes. Plaintext secrets are shown once at creation.</p>
   </div>
 </div>
 
@@ -114,9 +114,11 @@
           <td><strong>{{ t.client_name }}</strong></td>
           <td class="mono">{{ t.subject }}</td>
           <td>
-            {% for sc in t.scopes %}
-              <span class="pill {% if sc == "mcp:delete" %}critical{% else %}dark{% endif %}">{{ sc }}</span>
-            {% endfor %}
+            <div class="pill-list">
+              {% for sc in t.scopes %}
+                <span class="pill {% if sc == "mcp:delete" %}critical{% else %}dark{% endif %}">{{ sc }}</span>
+              {% endfor %}
+            </div>
           </td>
           <td class="mono">{{ t.created_at }}</td>
           <td class="mono">{{ t.last_used }}</td>
