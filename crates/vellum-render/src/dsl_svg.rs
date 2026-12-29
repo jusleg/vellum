@@ -1549,29 +1549,10 @@ fn render_metric_banner(
         Some(un) => format!("{value} {un}"),
         None => value.to_owned(),
     };
-    let is_wave =
-        matches!(value.trim(), ":wave:" | "👋") && unit.is_none_or(|s| s.trim().is_empty());
-    let wave_side = (val_sz * 1.4).min(inner.h).min(inner.w * 0.45);
-    let val_w = if is_wave {
-        wave_side
-    } else {
-        estimate_text_width(&full_val, val_sz, true, true).min(inner.w * 0.52)
-    };
+    let val_w = estimate_text_width(&full_val, val_sz, true, true).min(inner.w * 0.52);
 
     let cy = inner.y + inner.h * 0.5;
-    if is_wave {
-        // The bundled text faces have no emoji. Draw this standalone metric
-        // in the foreground color so it works on a 1-bit inverted banner.
-        let side = wave_side;
-        let x = inner.x + inner.w - side;
-        let y = cy - side / 2.0;
-        let scale = side / 32.0;
-        let ink = ctx.palette.paper;
-        let _ = write!(
-            ctx.buf,
-            r#"<g transform="translate({x:.2} {y:.2}) scale({scale:.4})"><path fill="{ink}" transform="rotate(-24 16 16)" d="M9 18V8a1.5 1.5 0 0 1 3 0v7h1V5a1.5 1.5 0 0 1 3 0v10h1V4a1.5 1.5 0 0 1 3 0v11h1V8a1.5 1.5 0 0 1 3 0v12a8.5 8.5 0 0 1-16 4l-4-8q-1-3 2-2z"/><path fill="none" stroke="{ink}" stroke-width="1.6" stroke-linecap="round" d="M20 2q6 1 8 7M20 5q4 1 5 5M3 22q1 5 7 7M6 21q1 4 5 5"/></g>"#
-        );
-    } else if let Some(un) = unit.filter(|s| !s.trim().is_empty()) {
+    if let Some(un) = unit.filter(|s| !s.trim().is_empty()) {
         let uw = estimate_text_width(un, unit_sz, true, false);
         ctx.text(
             inner.x + inner.w,

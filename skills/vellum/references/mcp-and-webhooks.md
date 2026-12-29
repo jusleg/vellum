@@ -219,15 +219,15 @@ For conditionals, formatting, or computed chart arrays, declare a top-level `sou
   "kind": "dsl", "width": 800, "height": 480, "bit_depth": 1,
   "definition": {
     "version": 1,
-    "sources": { "power": "home.energy", "msg": "home.greeting" },
+    "sources": { "power": "home.energy", "grid": "home.grid" },
     "title": "{% if stale.power %}Power (stale){% else %}Power{% endif %}",
     "body": {
       "type": "rows",
       "children": [
         {
           "type": "metric_banner",
-          "title": "Greeting",
-          "value": "{% if msg.text == 'hi' %}:wave:{% else %}{{ msg.text }}{% endif %}"
+          "title": "Grid",
+          "value": "{% if grid.status == 'ok' %}ONLINE{% else %}{{ grid.status | upcase }}{% endif %}"
         },
         {
           "type": "sparkline",
@@ -243,7 +243,7 @@ For conditionals, formatting, or computed chart arrays, declare a top-level `sou
 
 - **Opt-in & safe:** Layouts without `definition.sources` treat `{{` and `{%` as literal text. Source values are never re-evaluated as Liquid and cannot change block `type`, `glyph`, `dither`, or `bit_depth`.
 - **Supported subset:** `if`, `unless`, `for item in alias.path` (one loop per field, automatically capped at 128 iterations), `stale.<alias>`, and core string/math/date filters (`default`, `upcase`, `downcase`, `capitalize`, `strip`, `size`, `first`, `last`, `date`, `plus`, `minus`, `times`, `divided_by`, `round`, `floor`, `ceil`). No partials, assignments, or range loops.
-- **Bounds:** Up to 4 KiB and 32 tags per field, 128 Liquid fields and 64 KiB total rendered text per screen. Standalone `:wave:` or `👋` in a `metric_banner` renders as a built-in vector glyph.
+- **Bounds:** Up to 4 KiB and 32 tags per field, 128 Liquid fields and 64 KiB total rendered text per screen.
 
 Each push replaces the entire JSON value, up to 128 KiB. A screen can reference 16 sources across 128 bindings. To delete a source, remove it from every current layout first. Recreate the name before restoring an older layout that needs it.
 
