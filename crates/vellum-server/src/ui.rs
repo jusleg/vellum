@@ -77,12 +77,14 @@ async fn handle_static(Path(path): Path<String>) -> Response {
     } else {
         "application/octet-stream"
     };
+    let cache_control = if trimmed.ends_with(".css") {
+        "public, max-age=300"
+    } else {
+        "public, max-age=86400"
+    };
     (
         StatusCode::OK,
-        [
-            (CONTENT_TYPE, mime),
-            (CACHE_CONTROL, "public, max-age=86400"),
-        ],
+        [(CONTENT_TYPE, mime), (CACHE_CONTROL, cache_control)],
         file.data.into_owned(),
     )
         .into_response()

@@ -114,9 +114,11 @@
           <td><strong>{{ t.client_name }}</strong></td>
           <td class="mono">{{ t.subject }}</td>
           <td>
-            {% for sc in t.scopes %}
-              <span class="pill {% if sc == "mcp:delete" %}critical{% else %}dark{% endif %}">{{ sc }}</span>
-            {% endfor %}
+            <div class="pill-list">
+              {% for sc in t.scopes %}
+                <span class="pill {% if sc == "mcp:delete" %}critical{% else %}dark{% endif %}">{{ sc }}</span>
+              {% endfor %}
+            </div>
           </td>
           <td class="mono">{{ t.created_at }}</td>
           <td class="mono">{{ t.last_used }}</td>

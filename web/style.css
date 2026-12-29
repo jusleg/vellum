@@ -68,6 +68,7 @@ a { color: inherit; }
   display: flex;
   align-items: baseline;
   gap: 10px;
+  line-height: 1;
 }
 
 .brand-title {
@@ -75,12 +76,14 @@ a { color: inherit; }
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+  line-height: 1;
 }
 
 .brand-sub {
   font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
+  line-height: 1;
 }
 
 .nav {
@@ -201,6 +204,13 @@ a { color: inherit; }
   padding: 10px 0;
   border-top: 1px dashed var(--border-soft);
   margin-top: 10px;
+}
+
+.pill-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .pill {
