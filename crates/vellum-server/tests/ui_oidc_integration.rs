@@ -1040,3 +1040,60 @@ async fn device_settings_ui_switches_live_display_from_1bit_to_2bit() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn static_app_icons_and_favicon_are_served_with_expected_mime_types() {
+    let srv = spawn_ui_server(AuthMode::None, None).await;
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/static/icon-light.png",
+        "/static/icon-dark.png",
+        "/static/apple-touch-icon.png",
+    ] {
+        let resp = client
+            .get(format!("{}{}", srv.base_url, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {path}");
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png"),
+            "expected image/png for {path}"
+        );
+        let bytes = resp.bytes().await.unwrap();
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n", "invalid PNG for {path}");
+    }
+
+    let ico = client
+        .get(format!("{}/favicon.ico", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ico.status(), StatusCode::OK);
+    assert_eq!(
+        ico.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/x-icon")
+    );
+    let ico_bytes = ico.bytes().await.unwrap();
+    assert_eq!(&ico_bytes[0..4], b"\x00\x00\x01\x00", "invalid ICO header");
+
+    let html = client
+        .get(format!("{}/", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains(r#"href="/static/icon-light.png" media="(prefers-color-scheme: light)""#)
+    );
+    assert!(html.contains(r#"href="/static/icon-dark.png" media="(prefers-color-scheme: dark)""#));
+    assert!(html.contains(r#"href="/static/apple-touch-icon.png""#));
+}

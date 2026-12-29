@@ -30,6 +30,7 @@ struct WebAssets;
 
 pub fn ui_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/favicon.ico", get(handle_favicon))
         .route("/static/{*path}", get(handle_static))
         .route("/", get(handle_overview))
         .route("/ui/alerts", post(handle_pin_alert))
@@ -69,6 +70,10 @@ async fn handle_static(Path(path): Path<String>) -> Response {
         "application/javascript; charset=utf-8"
     } else if trimmed.ends_with(".svg") {
         "image/svg+xml"
+    } else if trimmed.ends_with(".png") {
+        "image/png"
+    } else if trimmed.ends_with(".ico") {
+        "image/x-icon"
     } else {
         "application/octet-stream"
     };
@@ -76,6 +81,21 @@ async fn handle_static(Path(path): Path<String>) -> Response {
         StatusCode::OK,
         [
             (CONTENT_TYPE, mime),
+            (CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        file.data.into_owned(),
+    )
+        .into_response()
+}
+
+async fn handle_favicon() -> Response {
+    let Some(file) = WebAssets::get("favicon.ico") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, "image/x-icon"),
             (CACHE_CONTROL, "public, max-age=86400"),
         ],
         file.data.into_owned(),
