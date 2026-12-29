@@ -208,7 +208,42 @@ Pass these arguments to `vellum_preview_screen`. To save the layout, use the sam
 }
 ```
 
-Use `vellum_get_source` to inspect the latest payload. Paths use dots for keys and zero-based array indexes, such as `hourly.temperature_2m.0`. An empty path selects the whole value. Bind text fields only. Missing or non-scalar fields use the fallback, which defaults to `—`. Expired readings show ` (stale)`.
+Use `vellum_get_source` to inspect the latest payload. Paths use dots for keys and zero-based array indexes, such as `hourly.temperature_2m.0`. An empty path selects the whole value. Bind text fields, `sparkline` arrays (`values`, `secondary_bars`, `labels`), or `bar_chart` `items` directly. Missing or non-scalar text fields use the fallback, which defaults to `—`. Expired text readings show ` (stale)`.
+
+### Chart arrays & opt-in Liquid
+
+For conditionals, formatting, or computed chart arrays, declare a top-level `sources` map (1–16 aliases → source names) inside `definition` and use Liquid in layout strings:
+
+```json
+{
+  "kind": "dsl", "width": 800, "height": 480, "bit_depth": 1,
+  "definition": {
+    "version": 1,
+    "sources": { "power": "home.energy", "msg": "home.greeting" },
+    "title": "{% if stale.power %}Power (stale){% else %}Power{% endif %}",
+    "body": {
+      "type": "rows",
+      "children": [
+        {
+          "type": "metric_banner",
+          "title": "Greeting",
+          "value": "{% if msg.text == 'hi' %}:wave:{% else %}{{ msg.text }}{% endif %}"
+        },
+        {
+          "type": "sparkline",
+          "title": "Watts",
+          "unit": "W",
+          "values": "[{% for w in power.watts %}{{ w | round }}{% unless forloop.last %},{% endunless %}{% endfor %}]"
+        }
+      ]
+    }
+  }
+}
+```
+
+- **Opt-in & safe:** Layouts without `definition.sources` treat `{{` and `{%` as literal text. Source values are never re-evaluated as Liquid and cannot change block `type`, `glyph`, `dither`, or `bit_depth`.
+- **Supported subset:** `if`, `unless`, `for item in alias.path` (one loop per field, automatically capped at 128 iterations), `stale.<alias>`, and core string/math/date filters (`default`, `upcase`, `downcase`, `capitalize`, `strip`, `size`, `first`, `last`, `date`, `plus`, `minus`, `times`, `divided_by`, `round`, `floor`, `ceil`). No partials, assignments, or range loops.
+- **Bounds:** Up to 4 KiB and 32 tags per field, 128 Liquid fields and 64 KiB total rendered text per screen. Standalone `:wave:` or `👋` in a `metric_banner` renders as a built-in vector glyph.
 
 Each push replaces the entire JSON value, up to 128 KiB. A screen can reference 16 sources across 128 bindings. To delete a source, remove it from every current layout first. Recreate the name before restoring an older layout that needs it.
 

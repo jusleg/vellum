@@ -1,4 +1,4 @@
-//! Resolve data into text fields before deserializing the typed layout.
+//! Resolve data into text and chart fields before deserializing the typed layout.
 //! A producer cannot supply a block, change its type, or introduce another binding.
 use crate::error::CoreError;
 use serde::Deserialize;
@@ -84,12 +84,21 @@ pub fn dependencies(doc: &Value) -> Result<BTreeSet<String>, CoreError> {
         }
         Ok(())
     }
-    let mut names = BTreeSet::new();
+    let mut names = crate::templates::aliases(doc)?.into_values().collect();
     visit(doc, &mut names, &mut 0)?;
     Ok(names)
 }
 
 pub fn resolve(doc: &mut Value, samples: &BTreeMap<String, Sample>) -> Result<(), CoreError> {
+    crate::templates::render(doc, samples)?;
+    resolve_field(doc, samples, false)
+}
+
+fn resolve_field(
+    doc: &mut Value,
+    samples: &BTreeMap<String, Sample>,
+    chart_array: bool,
+) -> Result<(), CoreError> {
     if let Some(b) = binding(doc)? {
         let sample = samples
             .get(&b.source)
@@ -106,6 +115,16 @@ pub fn resolve(doc: &mut Value, samples: &BTreeMap<String, Sample>) -> Result<()
                 });
             }
         }
+        if chart_array {
+            *doc = match field {
+                Some(Value::Array(items)) if items.len() <= 128 => Value::Array(items.clone()),
+                Some(Value::Array(_)) => {
+                    return Err(CoreError::InvalidDsl("chart exceeds 128 points".into()));
+                }
+                _ => Value::Array(Vec::new()),
+            };
+            return Ok(());
+        }
         let value = match field {
             Some(Value::String(s)) if s.len() <= 1024 => Some(s.clone()),
             Some(v @ (Value::Number(_) | Value::Bool(_))) => Some(v.to_string()),
@@ -119,13 +138,18 @@ pub fn resolve(doc: &mut Value, samples: &BTreeMap<String, Sample>) -> Result<()
     } else {
         match doc {
             Value::Object(map) => {
-                for child in map.values_mut() {
-                    resolve(child, samples)?
+                let sparkline = map.get("type").and_then(Value::as_str) == Some("sparkline");
+                let bars = map.get("type").and_then(Value::as_str) == Some("bar_chart");
+                for (key, child) in map {
+                    let series = (sparkline
+                        && matches!(key.as_str(), "values" | "secondary_bars" | "labels"))
+                        || (bars && key == "items");
+                    resolve_field(child, samples, series)?
                 }
             }
             Value::Array(arr) => {
                 for child in arr {
-                    resolve(child, samples)?
+                    resolve_field(child, samples, false)?
                 }
             }
             _ => {}

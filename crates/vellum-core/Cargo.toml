@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+liquid.workspace = true
+liquid-lib.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

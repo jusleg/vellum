@@ -745,3 +745,97 @@ async fn mcp_named_sources_end_to_end() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn mcp_liquid_chart_refreshes_without_revising_the_template() {
+    let h = spawn_mcp_server().await;
+    let name = "home.power";
+    parse_tool_json(
+        &h.call_tool("vellum_upsert_source", json!({"name":name}))
+            .await,
+    );
+    let push = |watts: Vec<i32>| {
+        h.call_tool(
+            "vellum_push_source",
+            json!({"name":name,"data":{"watts":watts,"text":"hi"}}),
+        )
+    };
+    parse_tool_json(&push(vec![3, 1, 2, 5]).await);
+    let definition = json!({
+        "sources":{"power":name},
+        "title":"{% if power.text == 'hi' %}Hello{% else %}Power{% endif %}",
+        "body":{"type":"sparkline","title":"Power use","unit":"W",
+            "values":"[{% for n in power.watts %}{{ n }}{% unless forloop.last %},{% endunless %}{% endfor %}]"}
+    });
+    let args = json!({"slug":"power-chart","title":"Power","kind":"dsl","definition":definition});
+    let preview = h.call_tool("vellum_preview_screen", args.clone()).await;
+    assert_eq!(parse_tool_json(&preview)["dry_run"], true);
+    let up = parse_tool_json(&h.call_tool("vellum_upsert_screen", args.clone()).await);
+    let screen = || {
+        h.state
+            .store
+            .get_screen_by_slug("power-chart")
+            .unwrap()
+            .unwrap()
+    };
+    let target = RenderTarget {
+        width: 800,
+        height: 480,
+        bit_depth: BitDepth::One,
+        dither: DitherMode::Threshold,
+    };
+    let render = || {
+        h.state
+            .ensure_screen_png(&screen(), target, Utc::now(), true)
+            .unwrap()
+    };
+    assert_eq!(up["filename"], render().0);
+    parse_tool_json(&push(vec![1, 4, 3, 2]).await);
+    let changed = render().0;
+    assert_ne!(up["filename"], changed);
+    assert_eq!(render(), (changed, 0));
+    assert_eq!(screen().current_revision, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&screen().definition_json).unwrap(),
+        definition
+    );
+    let blocked = h
+        .call_tool("vellum_delete_source", json!({"name":name}))
+        .await;
+    assert_eq!(blocked["isError"], true);
+    let mut invalid = args;
+    invalid["definition"]["title"] = json!("{% if power.text %}");
+    assert_eq!(
+        h.call_tool("vellum_upsert_screen", invalid).await["isError"],
+        true
+    );
+    assert_eq!(screen().current_revision, 1);
+
+    // Conditional greeting -> :wave: metric vector glyph, and source values containing
+    // Liquid braces stay literal (never evaluated on a second pass).
+    let greet_def = json!({
+        "sources": {"power": name},
+        "title": "Greeting",
+        "body": {
+            "type": "metric_banner",
+            "title": "Status",
+            "subtitle": "{{ power.note }}",
+            "value": "{% if power.text == 'hi' %}:wave:{% else %}{{ power.text }}{% endif %}"
+        }
+    });
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_push_source",
+            json!({"name": name, "data": {"watts": [1, 4], "text": "hi", "note": "{{ power.text }}"}}),
+        )
+        .await,
+    );
+    let wave_preview = h
+        .call_tool(
+            "vellum_preview_screen",
+            json!({"kind": "dsl", "definition": greet_def}),
+        )
+        .await;
+    assert_ne!(wave_preview["isError"], Value::Bool(true));
+    assert_eq!(parse_tool_json(&wave_preview)["dry_run"], true);
+}
