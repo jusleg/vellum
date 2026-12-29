@@ -172,7 +172,9 @@ pub enum Block {
     ForecastStrip {
         days: Vec<ForecastDay>,
     },
+    #[serde(alias = "metric")]
     MetricBanner {
+        #[serde(alias = "label")]
         title: String,
         #[serde(default)]
         subtitle: Option<String>,

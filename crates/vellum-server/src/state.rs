@@ -224,13 +224,39 @@ impl AppState {
         now: DateTime<Utc>,
         update_default_hash: bool,
     ) -> anyhow::Result<(String, u64)> {
-        if let Some(cached) = self.store.get_cached_render(
-            &screen.id,
-            &screen.content_hash,
-            target.width,
-            target.height,
-            target.bit_depth,
-        )? && self.cache.exists_hash(&cached.png_hash)
+        self.render_and_cache(screen, target, now, update_default_hash, false)
+    }
+
+    pub(crate) fn render_and_cache(
+        &self,
+        screen: &Screen,
+        target: RenderTarget,
+        now: DateTime<Utc>,
+        update_default_hash: bool,
+        force: bool,
+    ) -> anyhow::Result<(String, u64)> {
+        let prepared = if screen.kind == ScreenKind::Dsl {
+            Some(self.prepare_layout(
+                serde_json::from_str(&screen.definition_json)?,
+                target,
+                now,
+            )?)
+        } else {
+            None
+        };
+        let cache_key = prepared
+            .as_ref()
+            .and_then(|(_, key)| key.as_deref())
+            .unwrap_or(&screen.content_hash);
+        if !force
+            && let Some(cached) = self.store.get_cached_render(
+                &screen.id,
+                cache_key,
+                target.width,
+                target.height,
+                target.bit_depth,
+            )?
+            && self.cache.exists_hash(&cached.png_hash)
         {
             if update_default_hash {
                 self.store.update_default_rendered_hash_if_content_matches(
@@ -243,11 +269,12 @@ impl AppState {
             return Ok((format!("{}.png", cached.png_hash), 0));
         }
 
-        let png = self.render_screen_uncached(screen, target)?;
+        let png =
+            self.render_screen_uncached(screen, target, prepared.as_ref().map(|(doc, _)| doc))?;
         let filename = self.cache.write_png(&png)?;
         self.store.put_cached_render(
             &screen.id,
-            &screen.content_hash,
+            cache_key,
             target.width,
             target.height,
             target.bit_depth,
@@ -265,10 +292,32 @@ impl AppState {
         Ok((filename, png.render_ms))
     }
 
-    pub fn render_screen_uncached(
+    /// Cache the fields that actually reach the display, including stale markers.
+    /// Never persist resolved source values into a screen revision.
+    pub(crate) fn prepare_layout(
+        &self,
+        mut layout: Value,
+        target: RenderTarget,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<(ScreenDoc, Option<String>)> {
+        let bound = self.store.resolve_layout(&mut layout, now)?;
+        let key = if bound {
+            Some(vellum_store::sha256_hex(&serde_json::to_vec(&(
+                "bound-v1",
+                target.dither,
+                &layout,
+            ))?))
+        } else {
+            None
+        };
+        Ok((serde_json::from_value(layout)?, key))
+    }
+
+    fn render_screen_uncached(
         &self,
         screen: &Screen,
         target: RenderTarget,
+        layout: Option<&ScreenDoc>,
     ) -> anyhow::Result<RenderedPng> {
         let labels = RenderLabels {
             slug: screen.slug.clone(),
@@ -281,11 +330,10 @@ impl AppState {
                     .unwrap_or(Value::Object(Default::default()));
                 self.renderer.render_preset(preset, &data, target)
             }
-            ScreenKind::Dsl => {
-                let doc: ScreenDoc = serde_json::from_str(&screen.definition_json)
-                    .map_err(|e| anyhow::anyhow!("invalid DSL JSON for '{}': {e}", screen.slug))?;
-                self.renderer.render_dsl(&doc, target)
-            }
+            ScreenKind::Dsl => self.renderer.render_dsl(
+                layout.ok_or_else(|| anyhow::anyhow!("missing layout"))?,
+                target,
+            ),
             ScreenKind::Svg => {
                 let svg = extract_svg_source(&screen.definition_json);
                 self.renderer.render_svg(&svg, target)

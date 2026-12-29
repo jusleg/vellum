@@ -61,6 +61,13 @@ async fn poll_once(
     let data_json = serde_json::to_string(&payload)?;
     let now = Utc::now();
 
+    // An optional named output works independently of the starter screen.
+    if let Some(name) = &cfg.source
+        && let Err(err) = state.with_store(|store| store.push_source(name, &payload, None, now))
+    {
+        tracing::warn!(source=%name,error=%err,"could not update weather source");
+    }
+
     // Atomically verify & update only if "weather" is still the built-in weather preset.
     let Some(updated) = state.with_store(|store| {
         store.apply_webhook_push_if_preset("weather", "weather", &data_json, now)
@@ -327,6 +334,7 @@ mod tests {
             longitude: -73.5,
             location_name: "MONTREAL".to_owned(),
             poll_minutes: 30,
+            source: None,
         };
         let mapped = map_open_meteo_to_preset(&parsed, &cfg);
         let target = RenderTarget::default();

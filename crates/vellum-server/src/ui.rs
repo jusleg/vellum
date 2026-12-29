@@ -242,6 +242,7 @@ struct TokensTemplate {
     flash_err: Option<String>,
     created_token: Option<String>,
     screen_slugs: Vec<String>,
+    source_names: Vec<String>,
     tokens: Vec<TokenRowView>,
     oauth_tokens: Vec<OAuthTokenRowView>,
 }
@@ -494,59 +495,15 @@ async fn handle_render_screen(
         bit_depth: screen.bit_depth,
         dither: screen.dither,
     };
-    let source = screen.clone();
     match state
-        .render_job(move |s| s.render_screen_uncached(&source, target))
+        .render_job(move |s| s.render_and_cache(&screen, target, now, true, true))
         .await
     {
-        Ok(png) => {
-            if let Err(err) = state.cache.write_png(&png) {
-                tracing::error!(error = %err, slug = %slug, "failed writing rendered PNG to cache");
-                return redirect_flash(
-                    &format!("/ui/screens/{slug}"),
-                    None,
-                    Some("Failed to save rendered PNG to cache"),
-                );
-            }
-            if let Err(err) = state.with_store(|store| {
-                store.put_cached_render(
-                    &screen.id,
-                    &screen.content_hash,
-                    target.width,
-                    target.height,
-                    target.bit_depth,
-                    &png.sha256,
-                    now,
-                )
-            }) {
-                tracing::error!(error = %err, slug = %slug, "failed persisting cached render row");
-                return redirect_flash(
-                    &format!("/ui/screens/{slug}"),
-                    None,
-                    Some("Failed to persist rendered metadata"),
-                );
-            }
-            if let Err(err) = state.with_store(|store| {
-                store.update_default_rendered_hash_if_content_matches(
-                    &screen.id,
-                    &screen.content_hash,
-                    &png.sha256,
-                    now,
-                )
-            }) {
-                tracing::error!(error = %err, slug = %slug, "failed updating default rendered hash");
-                return redirect_flash(
-                    &format!("/ui/screens/{slug}"),
-                    None,
-                    Some("Failed to update screen preview pointer"),
-                );
-            }
-            redirect_flash(
-                &format!("/ui/screens/{slug}"),
-                Some(&format!("Rendered '{slug}' in {} ms", png.render_ms)),
-                None,
-            )
-        }
+        Ok((_, ms)) => redirect_flash(
+            &format!("/ui/screens/{slug}"),
+            Some(&format!("Rendered '{slug}' in {ms} ms")),
+            None,
+        ),
         Err(err) => redirect_flash(&format!("/ui/screens/{slug}"), None, Some(&err.to_string())),
     }
 }
@@ -868,13 +825,16 @@ async fn handle_create_token(
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let Some(scope) = TokenScope::parse(form.scope.trim())
-        .filter(|s| matches!(s, TokenScope::Mcp | TokenScope::Webhook))
-    else {
+    let Some(scope) = TokenScope::parse(form.scope.trim()).filter(|s| {
+        matches!(
+            s,
+            TokenScope::Mcp | TokenScope::Webhook | TokenScope::Source
+        )
+    }) else {
         return redirect_flash(
             "/ui/tokens",
             None,
-            Some("Invalid token scope (expected 'mcp' or 'webhook')"),
+            Some("Invalid token scope (expected 'mcp', 'source' or 'webhook')"),
         );
     };
     let screen_slug = form
@@ -1116,6 +1076,12 @@ fn render_tokens_page(
         flash_err,
         created_token,
         screen_slugs,
+        source_names: state
+            .with_store(|s| s.list_sources(Utc::now()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.name)
+            .collect(),
         tokens,
         oauth_tokens,
     })

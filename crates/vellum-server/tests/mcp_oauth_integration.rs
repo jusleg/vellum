@@ -400,6 +400,22 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
         .unwrap();
     assert_ne!(list_res["result"]["isError"], Value::Bool(true));
 
+    for tool in [
+        "vellum_upsert_source",
+        "vellum_push_source",
+        "vellum_delete_source",
+    ] {
+        let denied:Value=client.post(format!("{}/mcp",srv.base_url)).bearer_auth(&access_token)
+        .json(&json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":tool,"arguments":{"name":"test","data":1}}}))
+        .send().await.unwrap().json().await.unwrap();
+        assert!(
+            denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("insufficient scope")
+        );
+    }
+
     // mcp:alerts -> ALLOWED
     let pin_res: Value = client
         .post(format!("{}/mcp", srv.base_url))

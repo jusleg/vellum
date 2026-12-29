@@ -19,7 +19,7 @@ Start with the guide matching the user's current step. For a fresh install, foll
 | 1b. Deploy in a Proxmox VE unprivileged LXC container (`systemd`) | [references/deploy-proxmox-lxc.md](references/deploy-proxmox-lxc.md) |
 | 2. Set up OIDC sign-in (Pocket ID, Authentik, Authelia, Keycloak) & HTTPS/LAN URLs | [references/oidc-tls.md](references/oidc-tls.md) |
 | 3. Pair a TRMNL OG / DIY ESP32 display, configure playlists, quiet hours & battery alerts | [references/trmnl-pairing.md](references/trmnl-pairing.md) |
-| 4. Connect an AI client to `/mcp` (OAuth 2.1 or Bearer), author screens, or push webhooks | [references/mcp-and-webhooks.md](references/mcp-and-webhooks.md) |
+| 4. Connect an AI client to `/mcp` (OAuth 2.1 or Bearer), author screens, bind named sources, or push webhooks | [references/mcp-and-webhooks.md](references/mcp-and-webhooks.md) |
 
 ## Non-Negotiable Operational Guardrails
 
@@ -28,7 +28,7 @@ Start with the guide matching the user's current step. For a fresh install, foll
 3. **Use `VELLUM_AUTH_MODE=oidc` outside localhost.** Only use `VELLUM_AUTH_MODE=none` for isolated local development.
 4. **Never expose port `9102` (`/metrics`) publicly.** On bare-metal/LXC, keep `VELLUM_METRICS_BIND_ADDR=127.0.0.1:9102` (or restrict to your monitoring LAN IP via firewall). In Docker, bind `0.0.0.0:9102` inside the container and publish only `127.0.0.1:9102:9102` on the host (or scrape over a private Docker network).
 5. **Inspect & preview before saving screens.** Before editing an existing screen over `/mcp`, call `vellum_get_screen` to preserve its existing fields (`auto_alert`, `data`, `bit_depth`, `dither`). Always call `vellum_preview_screen` to verify the rendered PNG before calling `vellum_upsert_screen`.
-6. **Confirm destructive actions.** Ask the user before calling `vellum_delete_screen` (especially with `force: true`) or revoking active OAuth/static tokens.
+6. **Confirm destructive actions.** Ask the user before calling `vellum_delete_screen` (especially with `force: true`) calling `vellum_delete_source`, or revoking active OAuth/static tokens.
 
 ## Core Ports & Environment Variables
 

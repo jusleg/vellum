@@ -18,7 +18,11 @@ sequenceDiagram
         Srv->>Store: Record device_telemetry, update Prometheus gauges, & maintain battery pin [INV-SCHED-07]
         Srv->>Store: Run Smart Scheduler inside BEGIN IMMEDIATE transaction [INV-SCHED-01..05]
         Store-->>Srv: Selected screen (or alert/fallback) + adaptive refresh_rate
-        alt Cached PNG missing in screen_renders for (content_hash, width, height, bit_depth)
+        opt DSL with named sources
+            Srv->>Store: Read referenced samples in one snapshot
+            Srv->>Srv: Resolve fields and stale markers before computing the render key
+        end
+        alt Cached PNG missing for render key, width, height and bit depth
             Srv->>Ren: Render DSL/SVG/Image with bundled fonts only
             Ren-->>Srv: Grayscale 1-bit/2-bit PNG bytes + SHA-256
             Srv->>Store: Persist PNG to cache dir & insert screen_renders cache row

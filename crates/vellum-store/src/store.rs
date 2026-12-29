@@ -1,3 +1,5 @@
+mod sources;
+pub use sources::SourceInfo;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -1052,6 +1054,7 @@ impl Store {
                 i64::from(input.bit_depth.as_u8()),
             ],
         )?;
+        sources::sync_dependencies(&tx, &screen_id, input.kind, &input.definition_json)?;
         prune_screen_revisions_tx(&tx, &screen_id)?;
 
         tx.commit()?;
@@ -1285,6 +1288,7 @@ impl Store {
                 i64::from(restored_bit_depth.as_u8()),
             ],
         )?;
+        sources::sync_dependencies(&tx, &screen.id, restored_kind, &target.definition_json)?;
         prune_screen_revisions_tx(&tx, &screen.id)?;
 
         tx.commit()?;
@@ -1915,6 +1919,12 @@ impl Store {
             ));
         }
         match (scope, screen_slug) {
+            (TokenScope::Source, Some(name)) => vellum_core::bindings::validate_source_name(name)?,
+            (TokenScope::Source, None) => {
+                return Err(StoreError::InvalidInput(
+                    "source tokens require a source name".into(),
+                ));
+            }
             (TokenScope::Webhook, Some(slug)) => validate_slug(slug)?,
             (TokenScope::Webhook, None) => {
                 return Err(StoreError::InvalidInput(
@@ -1933,6 +1943,7 @@ impl Store {
         let prefix = match scope {
             TokenScope::Mcp => "vlm_mcp_",
             TokenScope::Webhook => "vlm_wh_",
+            TokenScope::Source => "vlm_src_",
             TokenScope::Admin => "vlm_adm_",
         };
         let plaintext_token = generate_secret_token(prefix);
@@ -1940,6 +1951,15 @@ impl Store {
         let now_str = fmt_ts(now);
 
         let conn = self.lock()?;
+        if scope == TokenScope::Source
+            && !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE name=?1)",
+                params![screen_slug],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::NotFound("unknown source".into()));
+        }
         conn.execute(
             "INSERT INTO tokens (id, name, scope, screen_slug, token_hash, last_used_at, created_at, revoked_at)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL)",
@@ -1972,7 +1992,9 @@ impl Store {
         if plaintext_token.is_empty() {
             return Err(StoreError::Unauthorized("missing bearer token".to_owned()));
         }
-        if expected_scope == TokenScope::Webhook && expected_screen_slug.is_none() {
+        if matches!(expected_scope, TokenScope::Webhook | TokenScope::Source)
+            && expected_screen_slug.is_none()
+        {
             return Err(StoreError::Unauthorized(
                 "webhook verification requires screen_slug".to_owned(),
             ));
@@ -2001,7 +2023,9 @@ impl Store {
         for (record, stored_hash) in candidates {
             let hash_matches = constant_time_eq_hex(&candidate_hash, &stored_hash);
             let slug_matches = match expected_scope {
-                TokenScope::Webhook => record.screen_slug.as_deref() == expected_screen_slug,
+                TokenScope::Webhook | TokenScope::Source => {
+                    record.screen_slug.as_deref() == expected_screen_slug
+                }
                 _ => true,
             };
             if hash_matches && slug_matches {

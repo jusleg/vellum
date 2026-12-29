@@ -174,11 +174,13 @@ Tables (versioned SQL migrations run automatically at startup):
 - `device_logs`: `id`, `device_id`, `payload_json`, `recorded_at`
 - `screens`: `id`, `slug` (unique), `title`, `kind` (`dsl|svg|image|preset`), `preset_name`, `definition_json`, `data_json`, `auto_alert` (boolean, default `false`), `dither`, `bit_depth`, `current_revision`, `content_hash` (SHA-256 of canonical definition+data+dither), `rendered_hash` (default `800×480` preview PNG hash), `rendered_at`, `updated_at`
 - `screen_renders`: `id`, `screen_id`, `content_hash`, `width`, `height`, `bit_depth`, `png_hash`, `rendered_at` — unique on `(screen_id, content_hash, width, height, bit_depth)` so multi-resolution device PNGs are cached cleanly alongside the default preview
+- `sources`: `name`, `data_json`, `updated_at`, `stale_after_secs`
+- `screen_sources`: `screen_id`, `name` link each current layout to its sources. Screen edits and rollback replace these links atomically.
 - `screen_revisions`: `id`, `screen_id`, `revision`, `definition_json`, `data_json`, `author` (`ui|mcp|system`), `note`, `created_at`
 - `playlists`: `id`, `device_id`, `name`, `cursor_index`, `updated_at`
 - `playlist_items`: `id`, `playlist_id`, `screen_id`, `position`, `enabled`, `start_hour` (nullable), `end_hour` (nullable), `days_mask` (7-bit mask: `Mon = 1 << 0` .. `Sun = 1 << 6`, `0x7F` = every day, default `127`)
 - `alert_pins`: `id`, `device_id` (nullable = all devices), `key` (unique), `title`, `message`, `severity` (`warn|critical`), `screen_id` (nullable — uses built-in alert screen if null), `expires_at`, `created_at`, `cleared_at`
-- `tokens`: `id`, `name`, `scope` (`mcp|webhook|admin`), `screen_slug` (nullable, required for `webhook` scope), `token_hash` (SHA-256), `last_used_at`, `created_at`, `revoked_at`
+- `tokens`: `id`, `name`, `scope` (`mcp|webhook|source|admin`), `screen_slug` (screen slug for webhook tokens, source name for source tokens), `token_hash` (SHA-256), `last_used_at`, `created_at`, `revoked_at`
 - `oidc_pending_auth`: `state_hash` (primary key, SHA-256), `nonce`, `pkce_verifier`, `redirect_to`, `expires_at`, `created_at` (single-use; deleted atomically on callback)
 - `oidc_sessions`: `id`, `token_hash` (unique SHA-256 of cookie token), `subject`, `email`, `name`, `groups_json`, `expires_at`, `created_at`
 
@@ -209,7 +211,15 @@ On `GET /api/display` for device `D` at resolved local wall-clock time `T`:
 
 ---
 
-## 7. Scoped Webhooks (`POST /api/webhooks/:slug`)
+## 7. Live data
+
+### Named sources
+
+`POST /api/sources/:name` accepts up to 128 KiB of JSON. A bearer token with scope `source` must match that exact name. A successful push replaces the last sample and timestamp and returns 204. Invalid or mismatched credentials return 401. Deleting an unused source revokes its tokens.
+
+Names contain 1 to 64 lowercase ASCII letters, digits, underscores, hyphens and dots. Each dot-separated segment starts with a letter or digit. DSL text fields accept `{"source":"weather.local","path":"current.temperature_2m","fallback":"N/A"}`. Each screen supports 128 bindings and 16 sources. Preview and device renders resolve a single snapshot before cache lookup. The cache key includes displayed values and stale markers. A positive `stale_after_secs` adds ` (stale)` at expiry. Missing values, strings over 1024 bytes, objects, arrays and null use the fallback or `—`.
+
+### Scoped Webhooks (`POST /api/webhooks/:slug`)
 
 - **Auth:** `Authorization: Bearer <token>` matching a non-revoked `tokens` row with `scope = 'webhook'` AND `screen_slug = :slug`.
 - **Body:** Arbitrary JSON payload (max `128 KiB`) stored in `screens.data_json` in place (high-frequency webhook data updates do **not** append `screen_revisions` rows, preventing unbounded history growth; manual/UI/MCP mutations and `vellum_push_data` still append revisions).
@@ -224,7 +234,7 @@ On `GET /api/display` for device `D` at resolved local wall-clock time `T`:
 - **Transport:** MCP Streamable HTTP (`JSON-RPC 2.0`), supporting **both**:
   1. **MCP OAuth 2.1 Authorization** (`/.well-known/oauth-protected-resource` RFC 9728, `/.well-known/oauth-authorization-server` RFC 8414, `POST /oauth/register` RFC 7591 DCR, `GET/POST /oauth/authorize` PKCE `S256` with Pocket ID login + granular permission consent UI, `POST /oauth/token` with refresh rotation) enforcing user-selected scopes: `mcp:read`, `mcp:write`, `mcp:alerts`, `mcp:playlists`, `mcp:delete`.
   2. **Static Bearer tokens** (`Authorization: Bearer <token>` with `scope = 'mcp'`) created in `/ui/tokens` for headless automation (grants all 5 MCP scopes).
-- **Safety:** All mutating tools support dry-run preview or record a `screen_revisions` snapshot for instant undo via `vellum_rollback_screen`.
+Screen revisions preserve bindings. Rollback uses current readings and fails if a referenced name no longer exists. Source pushes do not create revisions.
 
 | Tool | Read/Write | Description |
 | --- | --- | --- |
@@ -232,6 +242,11 @@ On `GET /api/display` for device `D` at resolved local wall-clock time `T`:
 | `vellum_get_screen` | Read | Inspect a screen's DSL/SVG definition, current data JSON, and recent revisions |
 | `vellum_preview_screen` | Read (dry-run) | Validate & render a proposed DSL/SVG/image definition without saving; returns dimensions, render ms, and base64 PNG image |
 | `vellum_upsert_screen` | Write | Create or update a screen (`dsl`, `svg`, or `image`), save revision, render PNG |
+| `vellum_list_sources` | `mcp:read` | List names, freshness, last update time and screen counts |
+| `vellum_get_source` | `mcp:read` | Get metadata, latest JSON and an inferred schema for a name |
+| `vellum_upsert_source` | `mcp:write` | Create a name or set its expiry without changing the reading |
+| `vellum_push_source` | `mcp:write` | Replace one source's JSON without creating a screen revision |
+| `vellum_delete_source` | `mcp:delete` | Delete an unused source and revoke its tokens |
 | `vellum_push_data` | Write | Update a screen's `data_json` and re-render immediately |
 | `vellum_rollback_screen` | Write | Restore a screen to a previous revision number and re-render |
 | `vellum_delete_screen` | Write | Delete a screen (blocked if it's the sole enabled playlist item unless `force: true`) |

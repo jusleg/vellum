@@ -64,6 +64,7 @@ services:
       # WEATHER_LONGITUDE: "-74.01"
       # WEATHER_LOCATION_NAME: "Example City"
       # WEATHER_POLL_MINUTES: "30"
+      # WEATHER_SOURCE: "weather.local"  # Create this source first via MCP
     volumes:
       - vellum_data:/data
     healthcheck:

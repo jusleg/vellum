@@ -146,7 +146,7 @@ fn parse_tool_json(result: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn mcp_auth_handshake_and_all_twelve_tools_listed() {
+async fn mcp_auth_handshake_and_all_seventeen_tools_listed() {
     let h = spawn_mcp_server().await;
     let now = Utc::now();
 
@@ -190,7 +190,7 @@ async fn mcp_auth_handshake_and_all_twelve_tools_listed() {
         .unwrap();
     assert_eq!(notif.status(), StatusCode::ACCEPTED);
 
-    // tools/list returns all 12 SPEC.md §8 tools
+    // tools/list returns all 17 SPEC.md §8 tools
     let listed = h.rpc("tools/list", json!({})).await;
     let names: Vec<&str> = listed["result"]["tools"]
         .as_array()
@@ -198,7 +198,7 @@ async fn mcp_auth_handshake_and_all_twelve_tools_listed() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 17);
     for expected in [
         "vellum_list_screens",
         "vellum_get_screen",
@@ -212,6 +212,11 @@ async fn mcp_auth_handshake_and_all_twelve_tools_listed() {
         "vellum_get_playlist",
         "vellum_set_playlist",
         "vellum_get_device_health",
+        "vellum_list_sources",
+        "vellum_get_source",
+        "vellum_upsert_source",
+        "vellum_push_source",
+        "vellum_delete_source",
     ] {
         assert!(names.contains(&expected), "missing MCP tool: {expected}");
     }
@@ -480,4 +485,263 @@ async fn mcp_end_to_end_upsert_rollback_playlist_delete_guard_alerts_and_health(
         .await
         .unwrap();
     assert!(metrics_text.contains("vellum_mcp_tool_calls_total"));
+}
+
+#[tokio::test]
+async fn mcp_named_sources_end_to_end() {
+    let h = spawn_mcp_server().await;
+
+    // Create two named sources and push data to both via MCP
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_upsert_source",
+            json!({ "name": "weather.montreal", "stale_after_secs": 900 }),
+        )
+        .await,
+    );
+    parse_tool_json(
+        &h.call_tool("vellum_upsert_source", json!({ "name": "home.energy" }))
+            .await,
+    );
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_push_source",
+            json!({
+                "name": "weather.montreal",
+                "data": { "current": { "temp": 21, "label": "Montreal" } }
+            }),
+        )
+        .await,
+    );
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_push_source",
+            json!({ "name": "home.energy", "data": { "kw": 1.4 } }),
+        )
+        .await,
+    );
+
+    let listed = parse_tool_json(&h.call_tool("vellum_list_sources", json!({})).await);
+    let names: Vec<&str> = listed["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["home.energy", "weather.montreal"]);
+
+    let got = parse_tool_json(
+        &h.call_tool("vellum_get_source", json!({ "name": "weather.montreal" }))
+            .await,
+    );
+    assert_eq!(got["name"], "weather.montreal");
+    assert_eq!(got["data"]["current"]["temp"], 21);
+    assert_eq!(got["stale"], false);
+    assert_eq!(got["schema"]["current"]["temp"], "number");
+
+    // DSL screen binding metric_banner title/value (and subtitle) to both sources
+    let definition = json!({
+        "version": 1,
+        "title": "Weather",
+        "body": {
+            "type": "metric_banner",
+            "title": { "source": "weather.montreal", "path": "current.label", "fallback": "—" },
+            "value": { "source": "weather.montreal", "path": "current.temp", "fallback": "—" },
+            "subtitle": { "source": "home.energy", "path": "kw", "fallback": "—" }
+        }
+    });
+
+    let preview = h
+        .call_tool(
+            "vellum_preview_screen",
+            json!({
+                "kind": "dsl",
+                "width": 800,
+                "height": 480,
+                "bit_depth": 1,
+                "definition": definition.clone()
+            }),
+        )
+        .await;
+    assert_eq!(parse_tool_json(&preview)["dry_run"], true);
+    let preview_png = base64::engine::general_purpose::STANDARD
+        .decode(preview["content"][1]["data"].as_str().unwrap())
+        .unwrap();
+    assert!(preview_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let up = parse_tool_json(
+        &h.call_tool(
+            "vellum_upsert_screen",
+            json!({
+                "slug": "weather-board",
+                "title": "Weather",
+                "kind": "dsl",
+                "definition": definition,
+                "note": "bound to named sources"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(up["revision"], 1);
+
+    let screen = h
+        .state
+        .store
+        .get_screen_by_slug("weather-board")
+        .unwrap()
+        .unwrap();
+    let target = RenderTarget {
+        width: 800,
+        height: 480,
+        bit_depth: BitDepth::One,
+        dither: DitherMode::Threshold,
+    };
+    let (png_before, _) = h
+        .state
+        .ensure_screen_png(&screen, target, Utc::now(), true)
+        .unwrap();
+
+    assert_eq!(up["filename"], png_before);
+    let reg = h
+        .state
+        .store
+        .register_device(
+            RegisterDeviceInput::new("AA:BB:CC:DD:EE:FF", "Desk"),
+            Utc::now(),
+        )
+        .unwrap();
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_set_playlist",
+            json!({"items":[{"screen_slug":"weather-board","enabled":true}]}),
+        )
+        .await,
+    );
+    let wake = || {
+        h.client
+            .get(format!("{}/api/display", h.app_url))
+            .header("Access-Token", &reg.api_key)
+            .send()
+    };
+    let before: Value = wake().await.unwrap().json().await.unwrap();
+    assert_eq!(before["filename"], png_before);
+
+    // Source-scoped token pushes only to its own source
+    let src_tok = h
+        .state
+        .store
+        .create_token(
+            "weather-push",
+            TokenScope::Source,
+            Some("weather.montreal"),
+            Utc::now(),
+        )
+        .unwrap();
+    let push = |name: &'static str, token: String| {
+        let client = h.client.clone();
+        let url = format!("{}/api/sources/{name}", h.app_url);
+        async move {
+            client
+                .post(url)
+                .bearer_auth(token)
+                .json(&json!({ "current": { "temp": 25, "label": "Montreal" } }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(
+        push("weather.montreal", src_tok.plaintext_token.clone()).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        push("home.energy", src_tok.plaintext_token.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // New source data changes the rendered PNG without a new screen revision
+    let (png_after, _) = h
+        .state
+        .ensure_screen_png(&screen, target, Utc::now(), true)
+        .unwrap();
+    assert_ne!(png_before, png_after);
+    let after: Value = wake().await.unwrap().json().await.unwrap();
+    assert_eq!(after["filename"], png_after);
+    assert_eq!(after["update_firmware"], false);
+    assert_eq!(after["reset_firmware"], false);
+    let unchanged = parse_tool_json(
+        &h.call_tool("vellum_get_source", json!({"name":"home.energy"}))
+            .await,
+    );
+    assert_eq!(unchanged["data"]["kw"], 1.4);
+    let oversized = h
+        .client
+        .post(format!("{}/api/sources/weather.montreal", h.app_url))
+        .bearer_auth(&src_tok.plaintext_token)
+        .body("x".repeat(128 * 1024 + 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let (stale_png, _) = h
+        .state
+        .ensure_screen_png(
+            &screen,
+            target,
+            Utc::now() + chrono::Duration::minutes(16),
+            true,
+        )
+        .unwrap();
+    assert_ne!(stale_png, png_after);
+    let (fresh_png, ms) = h
+        .state
+        .ensure_screen_png(&screen, target, Utc::now(), true)
+        .unwrap();
+    assert_eq!(fresh_png, png_after);
+    assert_eq!(ms, 0);
+    let screen_after = h
+        .state
+        .store
+        .get_screen_by_slug("weather-board")
+        .unwrap()
+        .unwrap();
+    assert_eq!(screen_after.current_revision, screen.current_revision);
+
+    // Referenced sources cannot be deleted
+    let blocked = h
+        .call_tool(
+            "vellum_delete_source",
+            json!({ "name": "weather.montreal" }),
+        )
+        .await;
+    assert_eq!(blocked["isError"], true);
+
+    // After deleting the screen, deletion succeeds and revokes its token;
+    // recreating the source does not revive the old token
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_delete_screen",
+            json!({ "slug": "weather-board", "force": true }),
+        )
+        .await,
+    );
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_delete_source",
+            json!({ "name": "weather.montreal" }),
+        )
+        .await,
+    );
+    parse_tool_json(
+        &h.call_tool(
+            "vellum_upsert_source",
+            json!({ "name": "weather.montreal", "stale_after_secs": 900 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        push("weather.montreal", src_tok.plaintext_token.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
 }

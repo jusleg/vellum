@@ -25,15 +25,23 @@
     <label>Scope
       <select name="scope" data-testid="select-token-scope">
         <option value="mcp">mcp (AI agent /mcp)</option>
+        <option value="source">source (push to 1 data source)</option>
         <option value="webhook">webhook (scoped to 1 screen)</option>
       </select>
     </label>
-    <label>Screen Slug (required for webhook scope)
+    <label>Target (required for source or webhook)
       <select name="screen_slug" data-testid="select-token-slug">
         <option value="">— none —</option>
+        <optgroup label="Sources">
+        {% for s in source_names %}
+        <option value="{{ s }}">{{ s }}</option>
+        {% endfor %}
+        </optgroup>
+        <optgroup label="Screens">
         {% for s in screen_slugs %}
         <option value="{{ s }}">{{ s }}</option>
         {% endfor %}
+        </optgroup>
       </select>
     </label>
     <button type="submit" class="primary" data-testid="btn-create-token">Create Token</button>
@@ -47,7 +55,7 @@
       <tr>
         <th>Name</th>
         <th>Scope</th>
-        <th>Screen Slug</th>
+        <th>Target</th>
         <th>Created</th>
         <th>Last Used</th>
         <th>Status / Action</th>

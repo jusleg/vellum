@@ -151,6 +151,7 @@ impl AlertSeverity {
 pub enum TokenScope {
     Mcp,
     Webhook,
+    Source,
     Admin,
 }
 
@@ -201,11 +202,11 @@ impl McpScope {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Read => "Read screens, previews, playlists & device health",
-            Self::Write => "Create/update screens, push data & roll back revisions",
+            Self::Read => "Read sources, screens, previews, playlists & device health",
+            Self::Write => "Create/update sources and screens, push data & roll back revisions",
             Self::Alerts => "Pin and clear priority outage alerts",
             Self::Playlists => "Edit device playlists, time windows & quiet hours",
-            Self::Delete => "Delete screens (destructive)",
+            Self::Delete => "Delete screens and unused sources (destructive)",
         }
     }
 
@@ -219,6 +220,7 @@ impl TokenScope {
         match self {
             Self::Mcp => "mcp",
             Self::Webhook => "webhook",
+            Self::Source => "source",
             Self::Admin => "admin",
         }
     }
@@ -227,6 +229,7 @@ impl TokenScope {
         match s {
             "mcp" => Some(Self::Mcp),
             "webhook" => Some(Self::Webhook),
+            "source" => Some(Self::Source),
             "admin" => Some(Self::Admin),
             _ => None,
         }

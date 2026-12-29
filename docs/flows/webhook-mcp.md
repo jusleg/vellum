@@ -11,6 +11,15 @@ sequenceDiagram
     participant Store as vellum-store (SQLite)
     participant Ren as vellum-render
 
+    Hook->>Srv: POST /api/sources/:name with source token and JSON
+    Srv->>Store: Check scope and name, then replace sample and timestamp atomically
+    alt Invalid or mismatched token
+        Srv-->>Hook: 401 Unauthorized
+    else Accepted
+        Srv-->>Hook: 204 No Content
+        Note over Srv,Store: Resolve on next render without a screen revision
+    end
+
     rect rgb(245, 245, 245)
         Note over Hook,Ren: Scoped Webhook Push (POST /api/webhooks/:slug)
         Hook->>Srv: POST /api/webhooks/:slug (Bearer token, JSON <= 128 KiB)
