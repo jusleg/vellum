@@ -26,7 +26,7 @@ jobs:
         with:
           path: .artifacts/site
   deploy:
-    if: github.ref == 'refs/heads/main' && github.event.repository.private == false && vars.PUBLISH_PAGES == 'true'
+    if: github.ref == 'refs/heads/main' && vars.PUBLISH_PAGES == 'true'
     needs: build
     permissions:
       pages: write
