@@ -21,6 +21,9 @@ const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SVG_NODES: usize = 25_000;
 const MAX_SVG_DEPTH: usize = 48;
 const MAX_SVG_USE_ELEMENTS: usize = 64;
+const MAX_REUSABLE_PAINT_DEFS: usize = 32;
+const MAX_PATH_DATA_BYTES: usize = 65_536;
+const MIN_PATTERN_TILE_PX: f32 = 4.0;
 
 const ALLOWED_ELEMENTS: &[&str] = &[
     "svg",
@@ -167,21 +170,34 @@ pub fn sanitize_svg(input: &str) -> Result<String, RenderError> {
         )));
     }
 
-    // Pre-index all element IDs so we can block `<use>` chains targeting ANY element
-    // (including top-level `<g id="...">`, `<pattern>`, `<mask>`, `<clipPath>`) whose
-    // subtree itself contains a `<use>` element — eliminating exponential DAG expansion.
+    // Pre-index all element IDs and REJECT duplicate IDs across the document so a
+    // stripped/disallowed or earlier sibling element with the same `id` can never shadow
+    // a surviving `<g id="..."><use .../></g>` during `<use>` DAG inspection.
     let mut id_map: HashMap<&str, Node<'_, '_>> = HashMap::new();
     for node in doc.descendants() {
         if node.is_element()
             && let Some(id) = node.attribute("id")
+            && id_map.insert(id, node).is_some()
         {
-            id_map.entry(id).or_insert(node);
+            return Err(RenderError::UnsafeSvg(format!(
+                "duplicate element id '{id}' is forbidden"
+            )));
         }
     }
 
     let mut out = String::with_capacity(input.len().min(64 * 1024));
     let mut use_count = 0usize;
-    serialize_node(root, true, 0, false, &id_map, &mut use_count, &mut out)?;
+    let mut paint_def_count = 0usize;
+    serialize_node(
+        root,
+        true,
+        0,
+        false,
+        &id_map,
+        &mut use_count,
+        &mut paint_def_count,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -196,6 +212,7 @@ fn subtree_contains_use(node: Node<'_, '_>, depth: usize) -> bool {
         .any(|child| subtree_contains_use(child, depth + 1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serialize_node(
     node: Node<'_, '_>,
     is_root: bool,
@@ -203,6 +220,7 @@ fn serialize_node(
     in_reusable_def: bool,
     id_map: &HashMap<&str, Node<'_, '_>>,
     use_count: &mut usize,
+    paint_def_count: &mut usize,
     out: &mut String,
 ) -> Result<(), RenderError> {
     if depth > MAX_SVG_DEPTH {
@@ -226,6 +244,30 @@ fn serialize_node(
     if !ALLOWED_ELEMENTS.contains(&tag) {
         // Strip disallowed element and its entire subtree.
         return Ok(());
+    }
+
+    if matches!(
+        tag,
+        "pattern" | "mask" | "clipPath" | "linearGradient" | "radialGradient"
+    ) {
+        *paint_def_count += 1;
+        if *paint_def_count > MAX_REUSABLE_PAINT_DEFS {
+            return Err(RenderError::UnsafeSvg(format!(
+                "SVG exceeds maximum of {MAX_REUSABLE_PAINT_DEFS} paint/clip/mask definitions"
+            )));
+        }
+        if tag == "pattern" {
+            for dim_attr in ["width", "height"] {
+                if let Some(raw_dim) = node.attribute(dim_attr)
+                    && let Some(px) = parse_plain_svg_length(raw_dim)
+                    && px < MIN_PATTERN_TILE_PX
+                {
+                    return Err(RenderError::UnsafeSvg(format!(
+                        "<pattern> {dim_attr} ({px}) is below minimum tile size of {MIN_PATTERN_TILE_PX}px"
+                    )));
+                }
+            }
+        }
     }
 
     if tag == "use" {
@@ -306,6 +348,11 @@ fn serialize_node(
         }
 
         let val = attr.value();
+        if matches!(name, "d" | "points") && val.len() > MAX_PATH_DATA_BYTES {
+            return Err(RenderError::UnsafeSvg(format!(
+                "SVG '{name}' attribute exceeds maximum length of {MAX_PATH_DATA_BYTES} bytes"
+            )));
+        }
         if name == "style" {
             if !is_safe_css(val) {
                 continue;
@@ -346,6 +393,7 @@ fn serialize_node(
             child_in_reusable_def,
             id_map,
             use_count,
+            paint_def_count,
             out,
         )?;
     }
@@ -353,6 +401,15 @@ fn serialize_node(
     out.push_str(tag);
     out.push('>');
     Ok(())
+}
+
+fn parse_plain_svg_length(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.ends_with('%') {
+        return None;
+    }
+    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    numeric.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 fn is_safe_local_fragment(raw: &str) -> bool {

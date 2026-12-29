@@ -26,9 +26,14 @@ use crate::config::{AuthMode, OidcConfig};
 use crate::state::AppState;
 
 pub const SESSION_COOKIE_NAME: &str = "vellum_session";
+pub const LOGIN_BINDING_COOKIE_NAME: &str = "vellum_oidc_login";
 const PENDING_AUTH_TTL_MINS: i64 = 10;
 const SESSION_TTL_DAYS: i64 = 7;
 const DISCOVERY_TTL_SECS: i64 = 3600;
+const JWKS_TTL_SECS: i64 = 600;
+const MAX_OIDC_HTTP_BYTES: usize = 256 * 1024;
+const AUTH_RATE_LIMIT_MAX: u32 = 30;
+const AUTH_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct AuthenticatedAdmin {
@@ -52,11 +57,13 @@ pub struct OidcDiscovery {
 }
 
 type CachedDiscovery = Option<(OidcDiscovery, DateTime<Utc>)>;
+type CachedJwks = Option<(String, JwkSet, DateTime<Utc>)>;
 
 #[derive(Clone)]
 pub struct OidcRuntime {
     http: reqwest::Client,
     discovery: Arc<RwLock<CachedDiscovery>>,
+    jwks: Arc<RwLock<CachedJwks>>,
 }
 
 impl Default for OidcRuntime {
@@ -76,6 +83,7 @@ impl OidcRuntime {
         Self {
             http,
             discovery: Arc::new(RwLock::new(None)),
+            jwks: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -87,14 +95,9 @@ impl OidcRuntime {
             return Ok(cached);
         }
         let url = format!("{}/.well-known/openid-configuration", cfg.issuer_url);
-        let doc: OidcDiscovery = self
-            .http
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let resp = self.http.get(&url).send().await?.error_for_status()?;
+        let bytes = read_bounded_bytes(resp, MAX_OIDC_HTTP_BYTES).await?;
+        let doc: OidcDiscovery = serde_json::from_slice(&bytes)?;
 
         // OIDC Discovery §4.3: returned issuer MUST exactly match configured issuer URL.
         if doc.issuer.trim_end_matches('/') != cfg.issuer_url.trim_end_matches('/') {
@@ -129,6 +132,41 @@ impl OidcRuntime {
         *self.discovery.write().await = Some((doc.clone(), now));
         Ok(doc)
     }
+
+    pub async fn get_jwks(&self, jwks_uri: &str, force_refresh: bool) -> anyhow::Result<JwkSet> {
+        let now = Utc::now();
+        if !force_refresh
+            && let Some((cached_uri, cached_set, fetched_at)) = self.jwks.read().await.clone()
+            && cached_uri == jwks_uri
+            && now - fetched_at < Duration::seconds(JWKS_TTL_SECS)
+        {
+            return Ok(cached_set);
+        }
+        let resp = self.http.get(jwks_uri).send().await?.error_for_status()?;
+        let bytes = read_bounded_bytes(resp, MAX_OIDC_HTTP_BYTES).await?;
+        let set: JwkSet = serde_json::from_slice(&bytes)?;
+        *self.jwks.write().await = Some((jwks_uri.to_owned(), set.clone(), now));
+        Ok(set)
+    }
+}
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        anyhow::bail!("OIDC upstream response exceeds {max_bytes} byte limit");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("OIDC upstream response exceeds {max_bytes} byte limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 pub fn oidc_router() -> Router<Arc<AppState>> {
@@ -152,8 +190,6 @@ struct CallbackQuery {
     state: Option<String>,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    error_description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,10 +202,19 @@ struct TokenEndpointResponse {
 
 async fn handle_login(
     State(state): State<Arc<AppState>>,
+    peer: crate::oidc::Peer,
     Query(query): Query<LoginQuery>,
 ) -> Response {
     if state.config.auth_mode == AuthMode::None {
         return Redirect::to("/").into_response();
+    }
+
+    let rl_key = rate_limit_key("oidc_login", peer);
+    if !state
+        .rate_limiter
+        .check(&rl_key, AUTH_RATE_LIMIT_MAX, AUTH_RATE_LIMIT_WINDOW)
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many login attempts").into_response();
     }
 
     let Some(oidc_cfg) = &state.config.oidc else {
@@ -201,14 +246,19 @@ async fn handle_login(
     let now = Utc::now();
     let expires_at = now + Duration::minutes(PENDING_AUTH_TTL_MINS);
 
-    if let Err(err) = state.store.insert_pending_auth(
-        &raw_state,
-        &nonce,
-        &pkce_verifier,
-        &redirect_to,
-        expires_at,
-        now,
-    ) {
+    if let Err(err) = state.with_store(|store| {
+        store.insert_pending_auth(
+            &raw_state,
+            &nonce,
+            &pkce_verifier,
+            &redirect_to,
+            expires_at,
+            now,
+        )
+    }) {
+        if matches!(err, vellum_store::StoreError::Conflict(_)) {
+            return (StatusCode::TOO_MANY_REQUESTS, "login capacity reached").into_response();
+        }
         tracing::error!(error = %err, "failed persisting pending OIDC auth state");
         return (StatusCode::INTERNAL_SERVER_ERROR, "auth state error").into_response();
     }
@@ -237,11 +287,27 @@ async fn handle_login(
         .append_pair("code_challenge", &code_challenge)
         .append_pair("code_challenge_method", "S256");
 
-    Redirect::to(auth_url.as_str()).into_response()
+    let secure_attr = if state.config.cookie_secure() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let state_binding = sha256_hex(raw_state.as_bytes());
+    let binding_cookie = format!(
+        "{LOGIN_BINDING_COOKIE_NAME}={state_binding}; HttpOnly; SameSite=Lax; Path=/auth/callback; Max-Age={}{secure_attr}",
+        PENDING_AUTH_TTL_MINS * 60
+    );
+
+    let mut resp = Redirect::to(auth_url.as_str()).into_response();
+    if let Ok(cval) = HeaderValue::from_str(&binding_cookie) {
+        resp.headers_mut().append(SET_COOKIE, cval);
+    }
+    resp
 }
 
 async fn handle_callback(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     if state.config.auth_mode == AuthMode::None {
@@ -252,8 +318,7 @@ async fn handle_callback(
     };
 
     if let Some(err) = query.error {
-        let desc = query.error_description.unwrap_or_default();
-        tracing::warn!(oidc_error = %err, description = %desc, "OIDC provider returned error");
+        tracing::warn!(oidc_error = %err, "OIDC provider returned error");
         return (
             StatusCode::FORBIDDEN,
             format!("OIDC authentication rejected: {err}"),
@@ -265,9 +330,26 @@ async fn handle_callback(
         return (StatusCode::BAD_REQUEST, "missing code or state parameter").into_response();
     };
 
+    // Bind callback to the browser that initiated `/auth/login` (defeats OIDC Login CSRF).
+    let expected_binding = sha256_hex(raw_state.as_bytes());
+    let Some(cookie_binding) = extract_cookie(&headers, LOGIN_BINDING_COOKIE_NAME) else {
+        return (
+            StatusCode::FORBIDDEN,
+            "missing OIDC login binding cookie; restart sign-in",
+        )
+            .into_response();
+    };
+    if !constant_time_eq_hex(&cookie_binding, &expected_binding) {
+        return (
+            StatusCode::FORBIDDEN,
+            "OIDC login binding mismatch; restart sign-in",
+        )
+            .into_response();
+    }
+
     // Single-use atomic state consumption (`INV-SEC-03` — rejects replays & expired state).
     let now = Utc::now();
-    let pending = match state.store.consume_pending_auth(&raw_state, now) {
+    let pending = match state.with_store(|store| store.consume_pending_auth(&raw_state, now)) {
         Ok(Some(p)) => p,
         Ok(None) => {
             return (
@@ -311,17 +393,26 @@ async fn handle_callback(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => match resp.json().await {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                tracing::error!(error = %err, "failed parsing OIDC token response");
-                return (StatusCode::BAD_GATEWAY, "invalid OIDC token response").into_response();
+        Ok(resp) if resp.status().is_success() => {
+            match read_bounded_bytes(resp, MAX_OIDC_HTTP_BYTES).await {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed parsing OIDC token response");
+                        return (StatusCode::BAD_GATEWAY, "invalid OIDC token response")
+                            .into_response();
+                    }
+                },
+                Err(err) => {
+                    tracing::error!(error = %err, "OIDC token response exceeded size limit");
+                    return (StatusCode::BAD_GATEWAY, "invalid OIDC token response")
+                        .into_response();
+                }
             }
-        },
+        }
         Ok(resp) => {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            tracing::warn!(status = %status, body = %body, "OIDC token exchange failed");
+            tracing::warn!(status = %status, "OIDC token exchange failed");
             return (StatusCode::FORBIDDEN, "OIDC token exchange failed").into_response();
         }
         Err(err) => {
@@ -338,16 +429,14 @@ async fn handle_callback(
             .into_response();
     };
 
-    // Fetch JWKS and verify signature, asymmetric alg allowlist, iss, aud, exp, and nonce (`INV-SEC-03`).
-    let jwks: JwkSet = match state.oidc.http.get(&discovery.jwks_uri).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.json().await {
-            Ok(set) => set,
-            Err(err) => {
-                tracing::error!(error = %err, "invalid JWKS JSON");
-                return (StatusCode::BAD_GATEWAY, "invalid JWKS response").into_response();
-            }
-        },
-        _ => return (StatusCode::BAD_GATEWAY, "failed fetching JWKS").into_response(),
+    // Fetch (cached) JWKS and verify signature, asymmetric alg allowlist, iss, aud, azp, exp,
+    // nbf, and nonce (`INV-SEC-03`). Refresh JWKS once on unknown `kid`.
+    let jwks = match state.oidc.get_jwks(&discovery.jwks_uri, false).await {
+        Ok(set) => set,
+        Err(err) => {
+            tracing::error!(error = %err, "failed fetching JWKS");
+            return (StatusCode::BAD_GATEWAY, "failed fetching JWKS").into_response();
+        }
     };
 
     let claims = match verify_id_token(
@@ -358,6 +447,28 @@ async fn handle_callback(
         &pending.nonce,
     ) {
         Ok(c) => c,
+        Err(msg) if msg.contains("not found in JWKS") => {
+            let refreshed = match state.oidc.get_jwks(&discovery.jwks_uri, true).await {
+                Ok(set) => set,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed refreshing JWKS");
+                    return (StatusCode::BAD_GATEWAY, "failed fetching JWKS").into_response();
+                }
+            };
+            match verify_id_token(
+                &id_token,
+                &refreshed,
+                &oidc_cfg.issuer_url,
+                &oidc_cfg.client_id,
+                &pending.nonce,
+            ) {
+                Ok(c) => c,
+                Err(err_msg) => {
+                    tracing::warn!(reason = %err_msg, "ID token validation failed after JWKS refresh");
+                    return (StatusCode::FORBIDDEN, err_msg).into_response();
+                }
+            }
+        }
         Err(msg) => {
             tracing::warn!(reason = %msg, "ID token validation failed");
             return (StatusCode::FORBIDDEN, msg).into_response();
@@ -397,7 +508,8 @@ async fn handle_callback(
             .send()
             .await
         && resp.status().is_success()
-        && let Ok(ui_claims) = resp.json::<Value>().await
+        && let Ok(ui_bytes) = read_bounded_bytes(resp, MAX_OIDC_HTTP_BYTES).await
+        && let Ok(ui_claims) = serde_json::from_slice::<Value>(&ui_bytes)
         && ui_claims.get("sub").and_then(Value::as_str) == Some(subject.as_str())
     {
         if email.is_none() {
@@ -420,12 +532,7 @@ async fn handle_callback(
 
     // Enforce `OIDC_ALLOWED_GROUPS` (`INV-SEC-03`).
     if !is_group_allowed(&groups, &oidc_cfg.allowed_groups) {
-        tracing::warn!(
-            subject = %subject,
-            user_groups = ?groups,
-            allowed_groups = ?oidc_cfg.allowed_groups,
-            "OIDC user denied by OIDC_ALLOWED_GROUPS"
-        );
+        tracing::warn!(subject = %subject, "OIDC user denied by OIDC_ALLOWED_GROUPS");
         return (
             StatusCode::FORBIDDEN,
             "your account is not in an allowed OIDC group",
@@ -434,14 +541,16 @@ async fn handle_callback(
     }
 
     let expires_at = now + Duration::days(SESSION_TTL_DAYS);
-    let created = match state.store.create_session(
-        &subject,
-        email.as_deref(),
-        name.as_deref(),
-        &groups,
-        expires_at,
-        now,
-    ) {
+    let created = match state.with_store(|store| {
+        store.create_session(
+            &subject,
+            email.as_deref(),
+            name.as_deref(),
+            &groups,
+            expires_at,
+            now,
+        )
+    }) {
         Ok(c) => c,
         Err(err) => {
             tracing::error!(error = %err, "failed creating OIDC session");
@@ -460,6 +569,9 @@ async fn handle_callback(
         SESSION_TTL_DAYS * 86_400
     );
 
+    let clear_binding = format!(
+        "{LOGIN_BINDING_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/auth/callback; Max-Age=0{secure_attr}"
+    );
     let safe_redirect = sanitize_next_path(Some(&pending.redirect_to));
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::FOUND;
@@ -467,7 +579,10 @@ async fn handle_callback(
         resp.headers_mut().insert(LOCATION, loc);
     }
     if let Ok(cval) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(SET_COOKIE, cval);
+        resp.headers_mut().append(SET_COOKIE, cval);
+    }
+    if let Ok(bval) = HeaderValue::from_str(&clear_binding) {
+        resp.headers_mut().append(SET_COOKIE, bval);
     }
     resp
 }
@@ -477,20 +592,6 @@ async fn handle_logout(
     headers: HeaderMap,
     Form(fields): Form<HashMap<String, String>>,
 ) -> Response {
-    if let Some(admin) = resolve_admin_session(&state, &headers)
-        && let Err(resp) = verify_csrf_request(
-            &state,
-            &headers,
-            &admin,
-            fields.get("_csrf").map(String::as_str),
-        )
-    {
-        return resp;
-    }
-
-    if let Some(token) = extract_session_cookie(&headers) {
-        let _ = state.store.delete_session(&token);
-    }
     let secure_attr = if state.config.cookie_secure() {
         "; Secure"
     } else {
@@ -499,12 +600,42 @@ async fn handle_logout(
     let clear_cookie =
         format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}");
 
+    let mut delete_failed = false;
+    if let Some(admin) = resolve_admin_session(&state, &headers) {
+        if let Err(resp) = verify_csrf_request(
+            &state,
+            &headers,
+            &admin,
+            fields.get("_csrf").map(String::as_str),
+        ) {
+            return resp;
+        }
+        if let Some(token) = extract_session_cookie(&headers)
+            && let Err(err) = state.with_store(|store| store.delete_session(&token))
+        {
+            tracing::error!(error = %err, "failed revoking OIDC session during logout");
+            delete_failed = true;
+        }
+    }
+
+    if delete_failed {
+        let mut resp = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to revoke server session; browser cookie cleared",
+        )
+            .into_response();
+        if let Ok(cval) = HeaderValue::from_str(&clear_cookie) {
+            resp.headers_mut().append(SET_COOKIE, cval);
+        }
+        return resp;
+    }
+
     let mut resp = Response::new(axum::body::Body::empty());
     *resp.status_mut() = StatusCode::FOUND;
     resp.headers_mut()
         .insert(LOCATION, HeaderValue::from_static("/auth/login"));
     if let Ok(cval) = HeaderValue::from_str(&clear_cookie) {
-        resp.headers_mut().insert(SET_COOKIE, cval);
+        resp.headers_mut().append(SET_COOKIE, cval);
     }
     resp
 }
@@ -524,7 +655,9 @@ pub fn resolve_admin_session(state: &AppState, headers: &HeaderMap) -> Option<Au
     }
 
     let token = extract_session_cookie(headers)?;
-    let session = state.store.get_valid_session(&token, Utc::now()).ok()??;
+    let session = state
+        .with_store(|store| store.get_valid_session(&token, Utc::now()))
+        .ok()??;
     if let Some(oidc_cfg) = &state.config.oidc
         && !is_group_allowed(&session.groups, &oidc_cfg.allowed_groups)
     {
@@ -635,17 +768,33 @@ fn is_allowed_oidc_endpoint(raw: &str, allow_loopback_http: bool) -> bool {
 }
 
 pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(COOKIE)?.to_str().ok()?;
-    for part in raw.split(';') {
-        let trimmed = part.trim();
-        if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-            let v = val.trim();
-            if !v.is_empty() {
-                return Some(v.to_owned());
+    extract_cookie(headers, SESSION_COOKIE_NAME)
+}
+
+pub fn extract_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    let prefix = format!("{cookie_name}=");
+    for hdr in headers.get_all(COOKIE) {
+        let Ok(raw) = hdr.to_str() else { continue };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix(&prefix) {
+                let v = val.trim();
+                if !v.is_empty() {
+                    return Some(v.to_owned());
+                }
             }
         }
     }
     None
+}
+
+// Only the transport peer is trusted. Proxied clients share the proxy's limit.
+pub type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
+pub fn rate_limit_key(bucket: &str, peer: Peer) -> String {
+    let ip = peer
+        .map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_default();
+    format!("{bucket}:{ip}")
 }
 
 pub fn pkce_s256_challenge(verifier: &str) -> String {
@@ -707,12 +856,24 @@ fn verify_id_token(
     let decoding_key =
         DecodingKey::from_jwk(jwk).map_err(|e| format!("unsupported JWK key: {e}"))?;
     let mut validation = Validation::new(header.alg);
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     validation.set_issuer(&[expected_issuer]);
     validation.set_audience(&[expected_audience]);
     validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.leeway = 60;
 
     let token_data = decode::<Value>(id_token, &decoding_key, &validation)
         .map_err(|e| format!("JWT signature/claims verification failed: {e}"))?;
+
+    // OIDC Core §3.1.3.7: if `aud` contains multiple audiences, `azp` MUST be present and
+    // equal `client_id` to prevent cross-RP ID-token replay.
+    if let Some(aud_arr) = token_data.claims.get("aud").and_then(Value::as_array)
+        && aud_arr.len() > 1
+        && token_data.claims.get("azp").and_then(Value::as_str) != Some(expected_audience)
+    {
+        return Err("multi-audience ID token missing matching azp claim".to_owned());
+    }
 
     let token_nonce = token_data
         .claims

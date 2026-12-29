@@ -1,0 +1,102 @@
+/* Vellum guide extras — loaded after style.css (copied from web/style.css).
+   Reuses the same variables and components; adds only guide layout. */
+
+html { scroll-behavior: smooth; }
+
+.guide-hero { padding: 36px 0 8px; }
+.guide-hero h1 {
+  font-size: 38px; line-height: 1.05; letter-spacing: -0.03em;
+  margin: 14px 0 12px; max-width: 720px;
+}
+.guide-hero .lede { font-size: 16px; line-height: 1.6; color: var(--muted); max-width: 680px; margin: 0; }
+.guide-hero .lede strong { color: var(--ink); }
+
+.stat-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+
+.section { margin-top: 36px; }
+.section > h2 { font-size: 20px; letter-spacing: -0.01em; margin: 0 0 6px; }
+.section > .section-sub { color: var(--muted); font-size: 13px; margin: 0 0 16px; max-width: 680px; line-height: 1.6; }
+
+/* Prominent agent prompt */
+.prompt-box {
+  border: 2px solid var(--ink); background: var(--surface);
+  border-radius: 4px; padding: 18px; margin-top: 20px;
+}
+.prompt-box .prompt-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.prompt-box h2 { margin: 0; font-size: 16px; }
+.prompt-box p { color: var(--muted); font-size: 13px; line-height: 1.6; margin: 8px 0 12px; }
+.prompt-text {
+  display: block; background: #111111; color: #ffffff;
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.65;
+  padding: 14px 16px; border-radius: 4px; white-space: pre-wrap; word-break: break-word;
+}
+.prompt-box .actions { margin-top: 12px; }
+.copied { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+/* Gallery tweaks on top of .grid-screens / .card / .eink-frame */
+.gallery .card-body p { margin: 6px 0 0; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+
+/* Steps */
+.steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
+.steps > li {
+  display: grid; grid-template-columns: 36px 1fr; gap: 14px;
+  padding: 14px 0; border-top: 1px dashed var(--border-soft);
+}
+.steps > li:first-child { border-top: none; padding-top: 4px; }
+.step-num {
+  width: 28px; height: 28px; border: 1.5px solid var(--ink); border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-family: var(--mono); font-size: 12px; font-weight: 700; background: var(--surface);
+}
+.steps h3 { margin: 2px 0 4px; font-size: 14px; }
+.steps p { margin: 0; font-size: 13px; line-height: 1.6; color: #2b2b2b; }
+.steps p + p { margin-top: 6px; }
+
+/* Code blocks (guide) */
+pre.guide-code {
+  background: #111111; color: #f2f2ee; border-radius: 4px;
+  padding: 14px 16px; overflow-x: auto; font-family: var(--mono);
+  font-size: 12px; line-height: 1.65; margin: 12px 0 0;
+}
+pre.guide-code .comment { color: #9a9a94; }
+code.inline { font-family: var(--mono); font-size: 12px; background: #ecece8; border: 1px solid var(--border-soft); padding: 1px 5px; border-radius: 3px; }
+
+/* Two-column method panels */
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+@media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } .guide-hero h1 { font-size: 30px; } }
+
+.callout {
+  border: 1.5px solid var(--warn-border); background: var(--warn-bg);
+  border-radius: 4px; padding: 12px 14px; font-size: 13px; line-height: 1.6; margin-top: 14px;
+}
+.callout strong { display: block; margin-bottom: 2px; }
+
+/* Feature list — plain, no card grid */
+.feature-list { margin: 0; padding: 0; list-style: none; }
+.feature-list li { padding: 12px 0; border-top: 1px solid var(--border-soft); display: grid; grid-template-columns: 220px 1fr; gap: 16px; }
+.feature-list li:first-child { border-top: none; }
+.feature-list h3 { margin: 0; font-size: 13.5px; }
+.feature-list p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; }
+@media (max-width: 640px) { .feature-list li { grid-template-columns: 1fr; gap: 4px; } }
+
+/* MCP tools */
+.tool-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+blockquote.example {
+  margin: 10px 0 0; padding: 10px 14px; background: #fafaf8;
+  border: 1px solid var(--border-soft); border-radius: 4px;
+  font-size: 13px; line-height: 1.6; font-style: italic; color: #2b2b2b;
+}
+
+.site-footer {
+  border-top: 2px solid var(--border); margin-top: 48px; padding: 20px 0 36px;
+  font-size: 12.5px; color: var(--muted); line-height: 1.7;
+}
+.site-footer a { text-decoration: underline; text-underline-offset: 2px; }
+.footer-row { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+
+.nav a:focus-visible, .btn:focus-visible, button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+.nav { flex-wrap: wrap; }
+.steps > li > div, .two-col > *, .panel { min-width: 0; }
+main { overflow-wrap: anywhere; }
+.grid-screens.gallery { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }

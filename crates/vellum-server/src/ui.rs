@@ -258,8 +258,7 @@ async fn handle_overview(
 
     let now = Utc::now();
     let alerts_raw = state
-        .store
-        .list_active_alerts(None, now)
+        .with_store(|store| store.list_active_alerts(None, now))
         .unwrap_or_default();
     let alerts = alerts_raw
         .into_iter()
@@ -272,7 +271,9 @@ async fn handle_overview(
         })
         .collect();
 
-    let screens_raw = state.store.list_screens().unwrap_or_default();
+    let screens_raw = state
+        .with_store(|store| store.list_screens())
+        .unwrap_or_default();
     let mut screens = Vec::with_capacity(screens_raw.len());
     for s in screens_raw {
         let target = RenderTarget {
@@ -281,7 +282,10 @@ async fn handle_overview(
             bit_depth: s.bit_depth,
             dither: s.dither,
         };
-        let preview_url = match state.ensure_screen_png(&s, target, now, true) {
+        let preview_url = match state
+            .ensure_screen_png_async(s.clone(), target, now, true)
+            .await
+        {
             Ok((filename, _)) => Some(format!("/screens/{filename}")),
             Err(_) => s.rendered_hash.map(|h| format!("/screens/{h}.png")),
         };
@@ -295,7 +299,7 @@ async fn handle_overview(
         });
     }
 
-    render_template(OverviewTemplate {
+    render_template_no_store(OverviewTemplate {
         page_title: "Screens".to_owned(),
         active_nav: "screens",
         auth_bypassed: admin.auth_bypassed,
@@ -352,18 +356,20 @@ async fn handle_pin_alert(
         },
     };
 
-    match state.store.upsert_alert_pin(
-        UpsertAlertPinInput {
-            device_id: None,
-            key: form.key.trim().to_owned(),
-            title: form.title.trim().to_owned(),
-            message: form.message.trim().to_owned(),
-            severity,
-            screen_id: None,
-            expires_at,
-        },
-        now,
-    ) {
+    match state.with_store(|store| {
+        store.upsert_alert_pin(
+            UpsertAlertPinInput {
+                device_id: None,
+                key: form.key.trim().to_owned(),
+                title: form.title.trim().to_owned(),
+                message: form.message.trim().to_owned(),
+                severity,
+                screen_id: None,
+                expires_at,
+            },
+            now,
+        )
+    }) {
         Ok(pin) => {
             state.refresh_active_alert_metrics(now);
             redirect_flash("/", Some(&format!("Pinned alert '{}'", pin.key)), None)
@@ -383,7 +389,7 @@ async fn handle_clear_alert(
     }
     // Axum's `Path` extractor already percent-decodes the route segment once.
     let now = Utc::now();
-    match state.store.clear_alert_pin(&key, now) {
+    match state.with_store(|store| store.clear_alert_pin(&key, now)) {
         Ok(_) => {
             state.refresh_active_alert_metrics(now);
             redirect_flash("/", Some(&format!("Cleared alert '{key}'")), None)
@@ -402,7 +408,11 @@ async fn handle_screen_detail(
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let Some(screen) = state.store.get_screen_by_slug(&slug).ok().flatten() else {
+    let Some(screen) = state
+        .with_store(|store| store.get_screen_by_slug(&slug))
+        .ok()
+        .flatten()
+    else {
         return redirect_flash("/", None, Some(&format!("Screen '{slug}' not found")));
     };
     let now = Utc::now();
@@ -412,7 +422,10 @@ async fn handle_screen_detail(
         bit_depth: screen.bit_depth,
         dither: screen.dither,
     };
-    let preview_url = match state.ensure_screen_png(&screen, target, now, true) {
+    let preview_url = match state
+        .ensure_screen_png_async(screen.clone(), target, now, true)
+        .await
+    {
         Ok((f, _)) => Some(format!("/screens/{f}")),
         Err(_) => screen
             .rendered_hash
@@ -421,8 +434,7 @@ async fn handle_screen_detail(
     };
 
     let revisions = state
-        .store
-        .list_revisions(&screen.id, 30)
+        .with_store(|store| store.list_revisions(&screen.id, 30))
         .unwrap_or_default()
         .into_iter()
         .map(|r| RevisionRowView {
@@ -433,7 +445,7 @@ async fn handle_screen_detail(
         })
         .collect();
 
-    render_template(ScreenDetailTemplate {
+    render_template_no_store(ScreenDetailTemplate {
         page_title: screen.title.clone(),
         active_nav: "screens",
         auth_bypassed: admin.auth_bypassed,
@@ -468,7 +480,11 @@ async fn handle_render_screen(
     if validate_slug(&slug).is_err() {
         return redirect_flash("/", None, Some("Invalid screen slug"));
     }
-    let Some(screen) = state.store.get_screen_by_slug(&slug).ok().flatten() else {
+    let Some(screen) = state
+        .with_store(|store| store.get_screen_by_slug(&slug))
+        .ok()
+        .flatten()
+    else {
         return redirect_flash("/", None, Some("Screen not found"));
     };
     let now = Utc::now();
@@ -478,10 +494,22 @@ async fn handle_render_screen(
         bit_depth: screen.bit_depth,
         dither: screen.dither,
     };
-    match state.render_screen_uncached(&screen, target) {
+    let source = screen.clone();
+    match state
+        .render_job(move |s| s.render_screen_uncached(&source, target))
+        .await
+    {
         Ok(png) => {
-            if state.cache.write_png(&png).is_ok() {
-                let _ = state.store.put_cached_render(
+            if let Err(err) = state.cache.write_png(&png) {
+                tracing::error!(error = %err, slug = %slug, "failed writing rendered PNG to cache");
+                return redirect_flash(
+                    &format!("/ui/screens/{slug}"),
+                    None,
+                    Some("Failed to save rendered PNG to cache"),
+                );
+            }
+            if let Err(err) = state.with_store(|store| {
+                store.put_cached_render(
                     &screen.id,
                     &screen.content_hash,
                     target.width,
@@ -489,12 +517,28 @@ async fn handle_render_screen(
                     target.bit_depth,
                     &png.sha256,
                     now,
+                )
+            }) {
+                tracing::error!(error = %err, slug = %slug, "failed persisting cached render row");
+                return redirect_flash(
+                    &format!("/ui/screens/{slug}"),
+                    None,
+                    Some("Failed to persist rendered metadata"),
                 );
-                let _ = state.store.update_default_rendered_hash_if_content_matches(
+            }
+            if let Err(err) = state.with_store(|store| {
+                store.update_default_rendered_hash_if_content_matches(
                     &screen.id,
                     &screen.content_hash,
                     &png.sha256,
                     now,
+                )
+            }) {
+                tracing::error!(error = %err, slug = %slug, "failed updating default rendered hash");
+                return redirect_flash(
+                    &format!("/ui/screens/{slug}"),
+                    None,
+                    Some("Failed to update screen preview pointer"),
                 );
             }
             redirect_flash(
@@ -520,13 +564,15 @@ async fn handle_rollback_screen(
         return redirect_flash("/", None, Some("Invalid screen slug"));
     }
     let now = Utc::now();
-    match state.store.rollback_screen(
-        &slug,
-        rev,
-        RevisionAuthor::Ui,
-        Some(format!("UI rollback to #{rev}")),
-        now,
-    ) {
+    match state.with_store(|store| {
+        store.rollback_screen(
+            &slug,
+            rev,
+            RevisionAuthor::Ui,
+            Some(format!("UI rollback to #{rev}")),
+            now,
+        )
+    }) {
         Ok(screen) => {
             let target = RenderTarget {
                 width: DEFAULT_WIDTH,
@@ -534,7 +580,10 @@ async fn handle_rollback_screen(
                 bit_depth: screen.bit_depth,
                 dither: screen.dither,
             };
-            match state.ensure_screen_png(&screen, target, now, true) {
+            match state
+                .ensure_screen_png_async(screen.clone(), target, now, true)
+                .await
+            {
                 Ok(_) => redirect_flash(
                     &format!("/ui/screens/{slug}"),
                     Some(&format!(
@@ -569,9 +618,11 @@ async fn handle_delete_screen(
     if validate_slug(&slug).is_err() {
         return redirect_flash("/", None, Some("Invalid screen slug"));
     }
-    match state.store.delete_screen(&slug, false) {
+    match state.with_store(|store| store.delete_screen(&slug, false)) {
         Ok(()) => {
             state.refresh_active_alert_metrics(Utc::now());
+            let cleanup = state.clone();
+            tokio::task::spawn_blocking(move || cleanup.sweep_stale_pngs(300));
             redirect_flash("/", Some(&format!("Deleted screen '{slug}'")), None)
         }
         Err(err) => redirect_flash("/", None, Some(&err.to_string())),
@@ -632,7 +683,7 @@ async fn handle_register_device(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    match state.store.register_device(input, Utc::now()) {
+    match state.with_store(|store| store.register_device(input, Utc::now())) {
         Ok(reg) => render_devices_page(
             &state,
             &admin,
@@ -681,7 +732,7 @@ async fn handle_update_device_settings(
         timezone: form.timezone,
     };
 
-    match state.store.update_device_settings(&device_id, input) {
+    match state.with_store(|store| store.update_device_settings(&device_id, input)) {
         Ok(dev) => redirect_flash(
             "/ui/devices",
             Some(&format!(
@@ -711,8 +762,7 @@ async fn handle_save_playlist(
     // Preserve any MCP-configured `days_mask` on existing playlist items so editing
     // quiet hours or item order in the Admin UI never silently wipes weekday schedules.
     let existing_days: HashMap<String, u8> = state
-        .store
-        .get_playlist(&device_id)
+        .with_store(|store| store.get_playlist(&device_id))
         .ok()
         .map(|pl| {
             pl.items
@@ -722,7 +772,9 @@ async fn handle_save_playlist(
         })
         .unwrap_or_default();
 
-    let screens = state.store.list_screens().unwrap_or_default();
+    let screens = state
+        .with_store(|store| store.list_screens())
+        .unwrap_or_default();
     let mut ranked: Vec<(i64, SetPlaylistItemInput)> = Vec::new();
     for s in screens {
         let enabled = fields.contains_key(&format!("enabled_{}", s.id));
@@ -768,16 +820,18 @@ async fn handle_save_playlist(
         );
     }
 
-    match state.store.set_playlist(
-        &device_id,
-        SetPlaylistInput {
-            items,
-            quiet_window,
-            quiet_refresh_secs,
-            default_refresh_secs,
-        },
-        Utc::now(),
-    ) {
+    match state.with_store(|store| {
+        store.set_playlist(
+            &device_id,
+            SetPlaylistInput {
+                items,
+                quiet_window,
+                quiet_refresh_secs,
+                default_refresh_secs,
+            },
+            Utc::now(),
+        )
+    }) {
         Ok(_) => redirect_flash("/ui/devices", Some("Saved playlist and quiet hours"), None),
         Err(err) => redirect_flash("/ui/devices", None, Some(&err.to_string())),
     }
@@ -814,8 +868,14 @@ async fn handle_create_token(
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let Some(scope) = TokenScope::parse(form.scope.trim()) else {
-        return redirect_flash("/ui/tokens", None, Some("Invalid token scope"));
+    let Some(scope) = TokenScope::parse(form.scope.trim())
+        .filter(|s| matches!(s, TokenScope::Mcp | TokenScope::Webhook))
+    else {
+        return redirect_flash(
+            "/ui/tokens",
+            None,
+            Some("Invalid token scope (expected 'mcp' or 'webhook')"),
+        );
     };
     let screen_slug = form
         .screen_slug
@@ -824,8 +884,7 @@ async fn handle_create_token(
         .filter(|s| !s.is_empty());
 
     match state
-        .store
-        .create_token(form.name.trim(), scope, screen_slug, Utc::now())
+        .with_store(|store| store.create_token(form.name.trim(), scope, screen_slug, Utc::now()))
     {
         Ok(created) => render_tokens_page(
             &state,
@@ -851,7 +910,7 @@ async fn handle_revoke_token(
     if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
     }
-    match state.store.revoke_token(&id, Utc::now()) {
+    match state.with_store(|store| store.revoke_token(&id, Utc::now())) {
         Ok(_) => redirect_flash("/ui/tokens", Some("Token revoked"), None),
         Err(err) => redirect_flash("/ui/tokens", None, Some(&err.to_string())),
     }
@@ -866,7 +925,7 @@ async fn handle_revoke_oauth_token(
     if let Err(resp) = require_admin_post(&state, &headers, Some(&csrf.csrf)) {
         return resp;
     }
-    match state.store.revoke_oauth_token(&id, Utc::now()) {
+    match state.with_store(|store| store.revoke_oauth_token(&id, Utc::now())) {
         Ok(_) => redirect_flash("/ui/tokens", Some("OAuth MCP connection revoked"), None),
         Err(err) => redirect_flash("/ui/tokens", None, Some(&err.to_string())),
     }
@@ -879,14 +938,17 @@ fn render_devices_page(
     flash_err: Option<String>,
     created_device_key: Option<String>,
 ) -> Response {
-    let all_screens = state.store.list_screens().unwrap_or_default();
-    let devices_raw = state.store.list_devices().unwrap_or_default();
+    let all_screens = state
+        .with_store(|store| store.list_screens())
+        .unwrap_or_default();
+    let devices_raw = state
+        .with_store(|store| store.list_devices())
+        .unwrap_or_default();
 
     let mut devices = Vec::with_capacity(devices_raw.len());
     for d in devices_raw {
         let telemetry = state
-            .store
-            .get_recent_telemetry(&d.id, 24)
+            .with_store(|store| store.get_recent_telemetry(&d.id, 24))
             .unwrap_or_default();
         let latest = telemetry.first();
         let latest_battery = latest
@@ -912,7 +974,7 @@ fn render_devices_page(
             .filter_map(|t| t.rssi.map(f64::from))
             .collect();
 
-        let pl = state.store.get_playlist(&d.id).ok();
+        let pl = state.with_store(|store| store.get_playlist(&d.id)).ok();
         let existing_map: HashMap<String, _> = pl
             .as_ref()
             .map(|p| {
@@ -1003,15 +1065,13 @@ fn render_tokens_page(
     created_token: Option<String>,
 ) -> Response {
     let screen_slugs = state
-        .store
-        .list_screens()
+        .with_store(|store| store.list_screens())
         .unwrap_or_default()
         .into_iter()
         .map(|s| s.slug)
         .collect();
     let tokens = state
-        .store
-        .list_tokens()
+        .with_store(|store| store.list_tokens())
         .unwrap_or_default()
         .into_iter()
         .map(|t| TokenRowView {
@@ -1029,8 +1089,7 @@ fn render_tokens_page(
         .collect();
 
     let oauth_tokens = state
-        .store
-        .list_oauth_tokens()
+        .with_store(|store| store.list_oauth_tokens())
         .unwrap_or_default()
         .into_iter()
         .map(|t| OAuthTokenRowView {

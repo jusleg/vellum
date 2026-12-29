@@ -744,6 +744,135 @@ fn dsl_grid_and_all_eight_weather_glyphs_render_cleanly() {
     assert_eq!((dec.width, dec.height), (800, 480));
 }
 
+// --- Security Hardening Round 3 Regression Tests ---
+
+#[test]
+fn render_image_extreme_aspect_ratio_crops_before_scaling_without_oom() {
+    // Regression test for H1: a tiny 1x4096 PNG previously caused `resize_to_fill(800, 480)`
+    // to allocate an 800x3,276,800 (~10 GB) intermediate buffer before cropping.
+    let renderer = Renderer::new();
+    let tall_strip = build_synthetic_test_image(1, 4096);
+    let wide_strip = build_synthetic_test_image(4096, 1);
+    let target = RenderTarget::new(800, 480, BitDepth::One, DitherMode::Threshold).unwrap();
+
+    let png_tall = renderer
+        .render_image(&tall_strip, target)
+        .expect("1x4096 image must crop before resize without OOM");
+    let png_wide = renderer
+        .render_image(&wide_strip, target)
+        .expect("4096x1 image must crop before resize without OOM");
+    assert_eq!((png_tall.width, png_tall.height), (800, 480));
+    assert_eq!((png_wide.width, png_wide.height), (800, 480));
+}
+
+#[test]
+fn sanitizer_blocks_duplicate_id_use_shadowing_and_paint_complexity_bombs() {
+    // Regression test for H2: stripped <script id="a"/> MUST NOT shadow <g id="a"><use .../></g>.
+    let dup_id_shadow = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+        <script id="a">alert(1)</script>
+        <g id="a"><use href="#b"/></g>
+        <g id="b"><rect width="10" height="10"/></g>
+        <use href="#a"/>
+    </svg>"##;
+    assert!(
+        sanitize_svg(dup_id_shadow).is_err(),
+        "duplicate element IDs across document must be rejected"
+    );
+
+    // Tiny <pattern> tile (1x1) rejected to prevent paint amplification.
+    let tiny_pattern = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480">
+        <defs><pattern id="p" width="1" height="1" patternUnits="userSpaceOnUse"><rect width="1" height="1" fill="#000"/></pattern></defs>
+        <rect width="800" height="480" fill="url(#p)"/>
+    </svg>"##;
+    assert!(
+        sanitize_svg(tiny_pattern).is_err(),
+        "1x1 pattern tile must be rejected"
+    );
+
+    // Oversized path `d` attribute rejected.
+    let huge_d = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M0 0 {}"/></svg>"#,
+        "L1 1 ".repeat(15_000)
+    );
+    assert!(
+        sanitize_svg(&huge_d).is_err(),
+        "oversized path d attribute must be rejected"
+    );
+}
+
+#[test]
+fn weather_preset_handles_multibyte_utf8_labels_without_panicking() {
+    // Regression test for H3: multibyte UTF-8 timestamps must never panic on byte-index slices.
+    let renderer = Renderer::new();
+    let payload = serde_json::json!({
+        "location": "Montréal",
+        "current": { "temperature_2m": 12.0, "apparent_temperature": 10.0, "relative_humidity_2m": 60.0, "weather_code": 2, "wind_speed_10m": 10.0, "surface_pressure": 1015.0 },
+        "hourly": {
+            "time": ["2026-06-15Té0:00", "2026-06-15T€:00"],
+            "temperature_2m": [12.0, 13.0],
+            "precipitation_probability": [10.0, 20.0]
+        },
+        "daily": {
+            "time": ["2026-éa-01", "1234-€-90"],
+            "weather_code": [2, 3],
+            "temperature_2m_max": [18.0, 19.0],
+            "temperature_2m_min": [9.0, 10.0]
+        }
+    });
+    let target = RenderTarget::default();
+    let png = renderer
+        .render_preset(PRESET_WEATHER, &payload, target)
+        .expect("multibyte UTF-8 weather labels must render without panicking");
+    assert_eq!((png.width, png.height), (800, 480));
+}
+
+#[test]
+fn dsl_validate_rejects_oversized_collections_and_non_finite_values() {
+    let many_items: Vec<_> = (0..100)
+        .map(|i| vellum_core::dsl::StatusItem {
+            label: format!("svc-{i}"),
+            up: true,
+            beats: vec![],
+            ping_ms: None,
+            uptime_pct: None,
+        })
+        .collect();
+    let oversized = ScreenDoc {
+        version: 1,
+        title: "Too Big".to_owned(),
+        subtitle: None,
+        dither: DitherMode::Threshold,
+        bit_depth: BitDepth::One,
+        header: None,
+        body: Block::StatusList {
+            title: None,
+            items: many_items,
+        },
+        footer: None,
+    };
+    assert!(oversized.validate().is_err());
+
+    let nan_host = ScreenDoc {
+        version: 1,
+        title: "NaN Host".to_owned(),
+        subtitle: None,
+        dither: DitherMode::Threshold,
+        bit_depth: BitDepth::One,
+        header: None,
+        body: Block::HostCard {
+            title: "node-01".to_owned(),
+            meta: None,
+            metrics: vec![vellum_core::dsl::HostMetric {
+                label: "CPU".to_owned(),
+                pct: f32::NAN,
+                value: "NaN".to_owned(),
+            }],
+        },
+        footer: None,
+    };
+    assert!(nan_host.validate().is_err());
+}
+
 // --- Release-Mode Latency Benchmark (`just bench-render`) ---
 
 #[test]

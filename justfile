@@ -72,6 +72,7 @@ tla:
       mkdir -p "$(dirname "$TLA_JAR")"
       curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" -o "$TLA_JAR"
     fi
+    echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  $TLA_JAR" | shasum -a 256 -c -
     java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
       -workers auto \
       -metadir .artifacts/tla-states \

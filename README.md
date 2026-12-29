@@ -22,6 +22,14 @@ npx skills add jusleg/vellum --skill vellum
 cp -R skills/vellum ~/.agents/skills/vellum
 ```
 
+## Installation guide
+
+Read the [TRMNL pairing instructions](skills/vellum/references/trmnl-pairing.md) or build the illustrated guide locally with `sh site/build.sh` and open `.artifacts/site/index.html`. The guide reuses the admin stylesheet and renderer test images.
+
+[![Deploy the static guide with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fjusleg%2Fvellum)
+
+The button deploys **only the documentation**. Run the server with Docker or Proxmox so SQLite and PNGs persist between requests.
+
 ## Rendered E-Ink Previews
 
 Every screen below is rendered natively in pure Rust (`resvg` + `tiny-skia` + bundled fonts, zero headless browser) to device-ready 1-bit B&W or 2-bit 4-level grayscale PNGs:
@@ -47,9 +55,9 @@ Once the [`skills/vellum/`](skills/vellum/SKILL.md) skill and `/mcp` are connect
 
 ### Built-in Streamable HTTP MCP (`/mcp`)
 
-Vellum exposes 12 native MCP tools at `POST /mcp` (`vellum_list_screens`, `vellum_get_screen`, `vellum_preview_screen`, `vellum_upsert_screen`, `vellum_push_screen_data`, `vellum_delete_screen`, `vellum_rollback_screen`, `vellum_list_devices`, `vellum_set_playlist`, `vellum_pin_alert`, `vellum_clear_alert`, `vellum_get_device_health`) with two authentication options:
+Vellum exposes 12 native MCP tools at `POST /mcp` (`vellum_list_screens`, `vellum_get_screen`, `vellum_preview_screen`, `vellum_upsert_screen`, `vellum_push_data`, `vellum_delete_screen`, `vellum_rollback_screen`, `vellum_get_playlist`, `vellum_set_playlist`, `vellum_pin_alert`, `vellum_clear_alert`, `vellum_get_device_health`) with two authentication options:
 
-- **OAuth 2.1 + PKCE (`S256`)** (RFC 9728 / 8414 / 7591 dynamic client registration): point any OAuth-capable MCP client at `https://your-vellum-host/mcp` and approve granular scopes (`mcp:read`, `mcp:write`, `mcp:alerts`, `mcp:schedule`, with `mcp:delete` unchecked by default) via your OIDC login.
+- **OAuth 2.1 + PKCE (`S256`)** (RFC 9728 / 8414 / 7591 dynamic client registration): point any OAuth-capable MCP client at `https://your-vellum-host/mcp` and approve granular scopes (`mcp:read`, `mcp:write`, `mcp:alerts`, `mcp:playlists`, with `mcp:delete` unchecked by default) via your OIDC login.
 - **Static Bearer Tokens:** mint and revoke `vlm_mcp_...` tokens on `/ui/tokens`.
 
 ## Highlights

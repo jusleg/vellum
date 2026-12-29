@@ -50,6 +50,40 @@ VELLUM_TIMEZONE="${VELLUM_TIMEZONE:-UTC}"
 log() { printf '[vellum-lxc] %s\n' "$*"; }
 die() { printf '[vellum-lxc] ERROR: %s\n' "$*" >&2; exit 1; }
 
+reject_control_chars() {
+  local name="$1" val="$2"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    die "${name} must not contain newline characters."
+  fi
+}
+
+reject_control_chars "VELLUM_PUBLIC_BASE_URL" "$VELLUM_PUBLIC_BASE_URL"
+reject_control_chars "VELLUM_TIMEZONE" "$VELLUM_TIMEZONE"
+reject_control_chars "CT_HOSTNAME" "$CT_HOSTNAME"
+[[ "$VELLUM_PUBLIC_BASE_URL" =~ ^https?://[A-Za-z0-9._-]+(:[0-9]+)?/?$ ]] \
+  || die "VELLUM_PUBLIC_BASE_URL must be an HTTP(S) origin with a hostname and optional port."
+[[ "$VELLUM_TIMEZONE" =~ ^[A-Za-z0-9_+/-]+$ ]] || die "Invalid VELLUM_TIMEZONE."
+
+# Parse a GitHub Release API JSON payload for a named asset's API URL using python3 or jq.
+extract_release_asset_url() {
+  local target_name="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+target = sys.argv[1]
+data = json.load(sys.stdin)
+for asset in data.get("assets", []):
+    if asset.get("name") == target:
+        print(asset.get("url", ""))
+        break
+' "$target_name"
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r --arg name "$target_name" '.assets[]? | select(.name == $name) | .url' | head -n1
+  else
+    die "Private release asset lookup requires python3 or jq on the Proxmox host."
+  fi
+}
+
 run() {
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '+ %q' "$1"; shift
@@ -79,14 +113,18 @@ case "$HOST_UNAME_M" in
 esac
 
 ASSET_NAME="vellum-server-${RUST_TARGET}"
+CHECKSUMS_NAME="SHA256SUMS.txt"
 if [[ "$VELLUM_VERSION" == "latest" ]]; then
   RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/latest/download/${ASSET_NAME}"
+  CHECKSUMS_URL="https://github.com/${VELLUM_REPO}/releases/latest/download/${CHECKSUMS_NAME}"
   RELEASE_API_URL="https://api.github.com/repos/${VELLUM_REPO}/releases/latest"
 else
   RELEASE_URL="https://github.com/${VELLUM_REPO}/releases/download/${VELLUM_VERSION}/${ASSET_NAME}"
+  CHECKSUMS_URL="https://github.com/${VELLUM_REPO}/releases/download/${VELLUM_VERSION}/${CHECKSUMS_NAME}"
   RELEASE_API_URL="https://api.github.com/repos/${VELLUM_REPO}/releases/tags/${VELLUM_VERSION}"
 fi
 PRIVATE_ASSET_URL=""
+PRIVATE_CHECKSUMS_URL=""
 
 # Preflight binary source BEFORE creating any Proxmox container so a missing binary
 # or unreleased GitHub tag never leaves a half-configured LXC behind.
@@ -105,20 +143,20 @@ else
   if [[ "$DRY_RUN" != "1" ]]; then
     if [[ -n "$GITHUB_TOKEN" ]]; then
       log "Preflight-checking private GitHub Release asset '${ASSET_NAME}' via API..."
-      PRIVATE_ASSET_URL="$(curl -fsSL \
+      RELEASE_JSON="$(curl -fsSL \
         -H "Authorization: Bearer ${GITHUB_TOKEN}" \
         -H "Accept: application/vnd.github+json" \
-        "$RELEASE_API_URL" \
-        | awk -v name="\"${ASSET_NAME}\"" '
-            /"url":.*"releases\/assets\// { url=$2; gsub(/[",]/, "", url) }
-            $0 ~ ("\"name\": *" name) { print url; exit }
-          ')"
-      [[ -n "$PRIVATE_ASSET_URL" ]] \
-        || die "Asset '${ASSET_NAME}' not found via ${RELEASE_API_URL}. Publish a tagged release first, or pass VELLUM_BINARY_PATH."
+        "$RELEASE_API_URL")"
+      PRIVATE_ASSET_URL="$(printf '%s' "$RELEASE_JSON" | extract_release_asset_url "$ASSET_NAME")"
+      PRIVATE_CHECKSUMS_URL="$(printf '%s' "$RELEASE_JSON" | extract_release_asset_url "$CHECKSUMS_NAME")"
+      [[ -n "$PRIVATE_ASSET_URL" && -n "$PRIVATE_CHECKSUMS_URL" ]] \
+        || die "Asset '${ASSET_NAME}' or '${CHECKSUMS_NAME}' not found via ${RELEASE_API_URL}. Publish a tagged release first, or pass VELLUM_BINARY_PATH."
     else
-      log "Preflight-checking release binary URL: ${RELEASE_URL}"
+      log "Preflight-checking release binary and checksums URLs..."
       curl -fsIL -o /dev/null "$RELEASE_URL" \
         || die "Release binary not reachable at ${RELEASE_URL}. Publish a tagged release first, set GITHUB_TOKEN for private releases, or build on Linux ${LXC_ARCH} and pass VELLUM_BINARY_PATH."
+      curl -fsIL -o /dev/null "$CHECKSUMS_URL" \
+        || die "Release checksums not reachable at ${CHECKSUMS_URL}."
     fi
   fi
 fi
@@ -169,7 +207,6 @@ run pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_NAME}" \
   --rootfs "${STORAGE}:${DISK_GB}" \
   --net0 "$NET0" \
   --unprivileged 1 \
-  --features nesting=1 \
   --onboot 1 \
   --start 0
 
@@ -203,20 +240,33 @@ if [[ -n "$VELLUM_BINARY_PATH" ]]; then
 else
   log "Downloading vellum-server (${RUST_TARGET}) from ${RELEASE_URL}..."
   if [[ "$DRY_RUN" == "1" ]]; then
-    log "[dry-run] Would download ${RELEASE_URL} and push to /usr/local/bin/vellum-server in CTID=${CTID}"
+    log "[dry-run] Would download ${RELEASE_URL}, verify against ${CHECKSUMS_NAME}, and push to /usr/local/bin/vellum-server in CTID=${CTID}"
   else
-    TMP_BIN="$(mktemp)"
-    trap 'rm -f "$TMP_BIN"' EXIT
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    TMP_BIN="${TMP_DIR}/${ASSET_NAME}"
+    TMP_SUMS="${TMP_DIR}/${CHECKSUMS_NAME}"
     if [[ -n "$PRIVATE_ASSET_URL" ]]; then
       curl -fsSL \
         -H "Authorization: Bearer ${GITHUB_TOKEN}" \
         -H "Accept: application/octet-stream" \
         "$PRIVATE_ASSET_URL" -o "$TMP_BIN"
+      curl -fsSL \
+        -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+        -H "Accept: application/octet-stream" \
+        "$PRIVATE_CHECKSUMS_URL" -o "$TMP_SUMS"
     else
       curl -fsSL "$RELEASE_URL" -o "$TMP_BIN"
+      curl -fsSL "$CHECKSUMS_URL" -o "$TMP_SUMS"
     fi
+    EXPECTED_SHA="$(awk -v name="$ASSET_NAME" '$2 == name { print $1; exit }' "$TMP_SUMS")"
+    [[ -n "$EXPECTED_SHA" ]] || die "No SHA-256 entry for ${ASSET_NAME} found in ${CHECKSUMS_NAME}."
+    ACTUAL_SHA="$(sha256sum "$TMP_BIN" | awk '{print $1}')"
+    [[ "$ACTUAL_SHA" == "$EXPECTED_SHA" ]] \
+      || die "SHA-256 mismatch for ${ASSET_NAME} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})."
+    log "Verified SHA-256 checksum for ${ASSET_NAME}."
     pct push "$CTID" "$TMP_BIN" /usr/local/bin/vellum-server --perms 0755
-    rm -f "$TMP_BIN"
+    rm -rf "$TMP_DIR"
     trap - EXIT
   fi
 fi
@@ -232,16 +282,22 @@ LXC_IP="$(pct exec "$CTID" -- ip -4 -o addr show dev eth0 | awk '{print $4}' | c
 LXC_IP="${LXC_IP:-127.0.0.1}"
 
 log "Writing /etc/vellum/vellum.env (mode 0640, root:vellum) and hardened systemd service..."
-pct exec "$CTID" -- bash -euo pipefail -c "cat > /etc/vellum/vellum.env <<'ENVEOF'
+TMP_CFG_DIR="$(mktemp -d)"
+chmod 0700 "$TMP_CFG_DIR"
+trap 'rm -rf "$TMP_CFG_DIR"' EXIT
+
+cat > "${TMP_CFG_DIR}/vellum.env" <<'ENVHEAD'
 # Vellum runtime configuration.
 # IMPORTANT: Replace the placeholder OIDC_* values below before opening the Admin UI
 # (otherwise /up passes while /auth/login returns 503).
 VELLUM_BIND_ADDR=0.0.0.0:2300
 VELLUM_METRICS_BIND_ADDR=127.0.0.1:9102
-VELLUM_PUBLIC_BASE_URL=${VELLUM_PUBLIC_BASE_URL}
-VELLUM_DEVICE_BASE_URL=http://${LXC_IP}:2300
-VELLUM_DATA_DIR=/var/lib/vellum
-VELLUM_TIMEZONE=${VELLUM_TIMEZONE}
+ENVHEAD
+printf 'VELLUM_PUBLIC_BASE_URL=%s\n' "$VELLUM_PUBLIC_BASE_URL" >> "${TMP_CFG_DIR}/vellum.env"
+printf 'VELLUM_DEVICE_BASE_URL=http://%s:2300\n' "$LXC_IP" >> "${TMP_CFG_DIR}/vellum.env"
+printf 'VELLUM_DATA_DIR=/var/lib/vellum\n' >> "${TMP_CFG_DIR}/vellum.env"
+printf 'VELLUM_TIMEZONE=%s\n' "$VELLUM_TIMEZONE" >> "${TMP_CFG_DIR}/vellum.env"
+cat >> "${TMP_CFG_DIR}/vellum.env" <<'ENVTAIL'
 RUST_LOG=info,vellum_server=info
 
 VELLUM_ALLOW_DEVICE_SETUP=false
@@ -254,11 +310,9 @@ OIDC_ISSUER_URL=
 OIDC_CLIENT_ID=
 OIDC_CLIENT_SECRET=
 OIDC_ALLOWED_GROUPS=admins
-ENVEOF
-chown root:vellum /etc/vellum/vellum.env
-chmod 0640 /etc/vellum/vellum.env
+ENVTAIL
 
-cat > /etc/systemd/system/vellum.service <<'UNITEOF'
+cat > "${TMP_CFG_DIR}/vellum.service" <<'UNITEOF'
 [Unit]
 Description=Vellum TRMNL BYOS E-Ink Server
 After=network-online.target
@@ -285,9 +339,15 @@ CapabilityBoundingSet=
 WantedBy=multi-user.target
 UNITEOF
 
+pct push "$CTID" "${TMP_CFG_DIR}/vellum.env" /etc/vellum/vellum.env --perms 0640 --group vellum
+pct push "$CTID" "${TMP_CFG_DIR}/vellum.service" /etc/systemd/system/vellum.service --perms 0644
+rm -rf "$TMP_CFG_DIR"
+trap - EXIT
+
+pct exec "$CTID" -- bash -euo pipefail -c '
 systemctl daemon-reload
 systemctl enable --now vellum.service
-"
+'
 
 log "Verifying /up healthcheck inside CTID=${CTID}..."
 for _ in $(seq 1 10); do
