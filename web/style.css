@@ -69,6 +69,7 @@ a { color: inherit; }
   align-items: baseline;
   gap: 10px;
   line-height: 1;
+  padding-top: 1px;
 }
 
 .brand-title {
