@@ -55,9 +55,9 @@ Once the [`skills/vellum/`](skills/vellum/SKILL.md) skill and `/mcp` are connect
 
 ### Built-in Streamable HTTP MCP (`/mcp`)
 
-Vellum exposes 12 native MCP tools at `POST /mcp` (`vellum_list_screens`, `vellum_get_screen`, `vellum_preview_screen`, `vellum_upsert_screen`, `vellum_push_screen_data`, `vellum_delete_screen`, `vellum_rollback_screen`, `vellum_list_devices`, `vellum_set_playlist`, `vellum_pin_alert`, `vellum_clear_alert`, `vellum_get_device_health`) with two authentication options:
+Vellum exposes 12 native MCP tools at `POST /mcp` (`vellum_list_screens`, `vellum_get_screen`, `vellum_preview_screen`, `vellum_upsert_screen`, `vellum_push_data`, `vellum_delete_screen`, `vellum_rollback_screen`, `vellum_get_playlist`, `vellum_set_playlist`, `vellum_pin_alert`, `vellum_clear_alert`, `vellum_get_device_health`) with two authentication options:
 
-- **OAuth 2.1 + PKCE (`S256`)** (RFC 9728 / 8414 / 7591 dynamic client registration): point any OAuth-capable MCP client at `https://your-vellum-host/mcp` and approve granular scopes (`mcp:read`, `mcp:write`, `mcp:alerts`, `mcp:schedule`, with `mcp:delete` unchecked by default) via your OIDC login.
+- **OAuth 2.1 + PKCE (`S256`)** (RFC 9728 / 8414 / 7591 dynamic client registration): point any OAuth-capable MCP client at `https://your-vellum-host/mcp` and approve granular scopes (`mcp:read`, `mcp:write`, `mcp:alerts`, `mcp:playlists`, with `mcp:delete` unchecked by default) via your OIDC login.
 - **Static Bearer Tokens:** mint and revoke `vlm_mcp_...` tokens on `/ui/tokens`.
 
 ## Highlights
