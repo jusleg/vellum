@@ -1030,7 +1030,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "vellum_preview_screen",
-            "description": "Dry-run validate and render a proposed DSL, SVG, image, or preset screen without saving; returns dimensions, render_ms, and base64 PNG image. DSL text fields accept {source, path, fallback?} with dot paths and zero-based indices. Discover names using vellum_list_sources.",
+            "description": "Dry-run validate and render a proposed DSL, SVG, image, or preset screen without saving; returns dimensions, render_ms, and base64 PNG image. DSL text fields accept {source, path, fallback?} with dot paths and zero-based indices. Bind sparkline values, secondary_bars, labels or bar_chart items directly to arrays. For Liquid, set definition.sources to an alias-to-name map and use {{ alias.field }}, {% if %}, {% for %} in text. Discover names using vellum_list_sources.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -1049,7 +1049,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "vellum_upsert_screen",
-            "description": "Create or update a screen (dsl, svg, image, or preset), save a monotonic revision snapshot, and render its preview PNG.",
+            "description": "Create or update a screen (dsl, svg, image, or preset), save a monotonic revision snapshot, and render its preview PNG. DSL supports the same source bindings and Liquid as vellum_preview_screen.",
             "annotations": { "readOnlyHint": false },
             "inputSchema": {
                 "type": "object",

@@ -6,6 +6,7 @@ pub mod dsl;
 pub mod error;
 pub mod protocol;
 pub mod scheduler;
+mod templates;
 pub mod types;
 
 pub const DEFAULT_WIDTH: u32 = 800;

@@ -36,7 +36,7 @@ Point your MCP client at `https://vellum.example.com/mcp` with your hostname. Si
 
 A screen can show the temperature from `weather.local` and power use from `home.energy`. Create each source once with `vellum_upsert_source`. Push JSON through MCP or give each sender a token for its own `POST /api/sources/{name}` endpoint.
 
-Each push replaces one source's latest reading. Every screen that uses it picks up the change on its next render. Rolling back a layout keeps the latest readings. See the [two-source example](skills/vellum/references/mcp-and-webhooks.md#named-sources).
+Each push replaces one source's latest reading. Every screen that uses it picks up the change on its next render. Rolling back a layout keeps the latest readings. Screens can bind text fields, sparkline/bar-chart arrays, or opt into bounded Liquid conditionals and loops (`definition.sources`). See the [two-source & Liquid examples](skills/vellum/references/mcp-and-webhooks.md#named-sources).
 
 ## Rendering and operations
 
