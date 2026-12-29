@@ -4,6 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ page_title }} · Vellum</title>
+  <link rel="icon" type="image/png" sizes="512x512" href="/static/icon-light.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/png" sizes="512x512" href="/static/icon-dark.png" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/htmx.min.js" defer></script>
 </head>
@@ -16,8 +20,11 @@
 
   <header class="topbar">
     <a class="brand" href="/">
-      <span class="brand-title">Vellum</span>
-      <span class="brand-sub">TRMNL BYOS · MCP-first</span>
+      <img class="brand-mark" src="/static/icon-light.png" alt="" width="28" height="28">
+      <span class="brand-text">
+        <span class="brand-title">Vellum</span>
+        <span class="brand-sub">TRMNL BYOS · MCP-first</span>
+      </span>
     </a>
 
     <nav class="nav" aria-label="Primary">

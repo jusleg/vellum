@@ -1,3 +1,10 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/icon-dark.png">
+    <img src="web/icon-light.png" alt="Vellum" width="72" height="72">
+  </picture>
+</p>
+
 # Vellum
 
 Run your own [TRMNL](https://usetrmnl.com/) server. Vellum renders e-ink screens in Rust, stores layouts and schedules in SQLite and serves images to stock TRMNL firmware. It runs as a single binary without a browser.

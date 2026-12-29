@@ -6,6 +6,8 @@ on:
     paths:
       - site/**
       - web/style.css
+      - web/*.png
+      - web/favicon.ico
       - crates/vellum-render/tests/golden/**
       - .github/workflows/pages.yml
 permissions:
