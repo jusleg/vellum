@@ -9,9 +9,7 @@ html { scroll-behavior: smooth; }
   margin: 14px 0 12px; max-width: 720px;
 }
 .guide-hero .lede { font-size: 16px; line-height: 1.6; color: var(--muted); max-width: 680px; margin: 0; }
-.guide-hero .lede strong { color: var(--ink); }
 
-.stat-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 
 .section { margin-top: 36px; }
 .section > h2 { font-size: 20px; letter-spacing: -0.01em; margin: 0 0 6px; }
@@ -58,7 +56,6 @@ pre.guide-code {
   padding: 14px 16px; overflow-x: auto; font-family: var(--mono);
   font-size: 12px; line-height: 1.65; margin: 12px 0 0;
 }
-pre.guide-code .comment { color: #9a9a94; }
 code.inline { font-family: var(--mono); font-size: 12px; background: #ecece8; border: 1px solid var(--border-soft); padding: 1px 5px; border-radius: 3px; }
 
 /* Two-column method panels */
@@ -80,7 +77,6 @@ code.inline { font-family: var(--mono); font-size: 12px; background: #ecece8; bo
 @media (max-width: 640px) { .feature-list li { grid-template-columns: 1fr; gap: 4px; } }
 
 /* MCP tools */
-.tool-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 blockquote.example {
   margin: 10px 0 0; padding: 10px 14px; background: #fafaf8;
   border: 1px solid var(--border-soft); border-radius: 4px;

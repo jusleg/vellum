@@ -23,6 +23,7 @@ pub struct WeatherConfig {
     pub longitude: f64,
     pub location_name: String,
     pub poll_minutes: u64,
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +134,9 @@ impl ServerConfig {
             (Some(latitude), Some(longitude)) => Some(WeatherConfig {
                 latitude,
                 longitude,
+                source: std::env::var("WEATHER_SOURCE")
+                    .ok()
+                    .filter(|v| !v.is_empty()),
                 location_name: env_or("WEATHER_LOCATION_NAME", "Local Weather"),
                 poll_minutes: std::env::var("WEATHER_POLL_MINUTES")
                     .ok()
@@ -143,6 +147,9 @@ impl ServerConfig {
             _ => None,
         };
 
+        if let Some(name) = weather.as_ref().and_then(|w| w.source.as_deref()) {
+            vellum_core::bindings::validate_source_name(name)?;
+        }
         Ok(Self {
             bind_addr,
             metrics_bind_addr,

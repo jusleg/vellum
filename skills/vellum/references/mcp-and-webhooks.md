@@ -32,6 +32,11 @@ Vellum implements RFC 9728 (`/.well-known/oauth-protected-resource`), RFC 8414 (
 | `vellum_get_screen` | `mcp:read` | Fetch a screen's `definition_json`, `data_json`, settings, and recent revision history |
 | `vellum_preview_screen` | `mcp:read` | **Dry-run** validate and render DSL, SVG, image, or preset; returns inline base64 PNG |
 | `vellum_upsert_screen` | `mcp:write` | Save a screen (`dsl`, `svg`, `image`, or `preset`), append a revision, and render PNG |
+| `vellum_list_sources` | `mcp:read` | List names, freshness, last update time and screen counts |
+| `vellum_get_source` | `mcp:read` | Get metadata, latest JSON and an inferred schema for a name |
+| `vellum_upsert_source` | `mcp:write` | Create a name or set its expiry without changing the reading |
+| `vellum_push_source` | `mcp:write` | Replace one source's JSON without creating a screen revision |
+| `vellum_delete_source` | `mcp:delete` | Delete an unused source and revoke its tokens |
 | `vellum_push_data` | `mcp:write` | Update `data_json`, append a revision, and re-render immediately (presets only) |
 | `vellum_rollback_screen` | `mcp:write` | Non-destructively restore a prior revision's definition, data, kind, preset, dither & bit depth |
 | `vellum_delete_screen` | `mcp:delete` | Delete a screen (blocked if sole enabled item in any playlist unless `force: true`) |
@@ -170,6 +175,42 @@ Example `preset` call (preview with `vellum_preview_screen` omitting `slug`/`tit
   }
 }
 ```
+
+## Named sources
+
+Create both sources before previewing the layout. Call `vellum_upsert_source` once with `{"name":"weather.local","stale_after_secs":3600}` and again with `{"name":"home.energy"}`. Omitting the interval or passing null disables expiry on that source.
+
+For Open-Meteo, set `WEATHER_LATITUDE`, `WEATHER_LONGITUDE` and `WEATHER_SOURCE=weather.local` in the server environment. The poller also updates the weather preset if present. For other APIs, schedule a script or Home Assistant automation to fetch the data and send only the fields you want to display.
+
+To test without a poller, call `vellum_push_source` with `{"name":"weather.local","data":{"current":{"temperature_2m":21}}}`. For the energy sender, open `/ui/tokens`, select the source scope and target `home.energy`. Store the token in `ENERGY_TOKEN` and send a reading.
+
+```sh
+curl -fsS https://vellum.example.com/api/sources/home.energy \
+  -H "Authorization: Bearer $ENERGY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"usage":"Power use: 1.8 kW"}'
+```
+
+Pass these arguments to `vellum_preview_screen`. To save the layout, use the same definition in `vellum_upsert_screen` with a slug and title.
+
+```json
+{
+  "kind": "dsl", "width": 800, "height": 480, "bit_depth": 1,
+  "definition": {
+    "version": 1, "title": "Home",
+    "body": {
+      "type": "metric_banner", "title": "Outside",
+      "value": {"source": "weather.local", "path": "current.temperature_2m", "fallback": "N/A"},
+      "unit": "°C",
+      "subtitle": {"source": "home.energy", "path": "usage"}
+    }
+  }
+}
+```
+
+Use `vellum_get_source` to inspect the latest payload. Paths use dots for keys and zero-based array indexes, such as `hourly.temperature_2m.0`. An empty path selects the whole value. Bind text fields only. Missing or non-scalar fields use the fallback, which defaults to `—`. Expired readings show ` (stale)`.
+
+Each push replaces the entire JSON value, up to 128 KiB. A screen can reference 16 sources across 128 bindings. To delete a source, remove it from every current layout first. Recreate the name before restoring an older layout that needs it.
 
 ## 5. Scoped Webhooks (`POST /api/webhooks/:slug`)
 

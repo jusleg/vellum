@@ -1,6 +1,7 @@
 //! Shared domain types, E-Ink DSL schema, validation, TRMNL protocol DTOs,
 //! and pure I/O-free Smart Scheduler state transitions.
 
+pub mod bindings;
 pub mod dsl;
 pub mod error;
 pub mod protocol;

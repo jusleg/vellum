@@ -91,7 +91,7 @@ Reference invariant IDs verbatim in `specs/tla/`, Rust test names/comments, and 
 
 ## Publishing the install guide and managing public CI
 
-Build the static guide with `sh site/build.sh`. Open `.artifacts/site/index.html` locally. Only that output directory is published. The Vercel button builds the same guide. The Rust server requires persistent storage.
+Build the static guide with `sh site/build.sh`. Open `.artifacts/site/index.html` locally. GitHub Pages publishes only that output directory. The Rust server requires persistent storage.
 
 After the repository becomes public, select **Require approval for all external contributors** in [Actions settings](https://github.com/jusleg/vellum/settings/actions). Review the diff, including build scripts and workflow changes, before approving each fork run. Keep PRs on standard GitHub-hosted runners with read-only permissions and no deployment secrets. Superseded runs cancel automatically. Release writes are restricted to the jobs that publish images and binaries.
 

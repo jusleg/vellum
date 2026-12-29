@@ -41,6 +41,7 @@ const SETUP_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(60);
 pub fn app_router(state: Arc<AppState>) -> Router {
     let webhook_route = Router::new()
         .route("/api/webhooks/{slug}", post(handle_webhook))
+        .route("/api/sources/{name}", post(handle_source))
         .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BYTES));
 
     let log_route = Router::new()
@@ -594,4 +595,32 @@ fn store_error_response(err: StoreError) -> Response {
 
 fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
+}
+
+async fn handle_source(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "missing source token");
+    };
+    let credential = match state
+        .with_store(|s| s.verify_token(token, TokenScope::Source, Some(&name), Utc::now()))
+    {
+        Ok(t) => t,
+        Err(e) => return store_error_response(e),
+    };
+    let bytes = match Bytes::from_request(request, &state).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    let Ok(data) = serde_json::from_slice(&bytes) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid JSON");
+    };
+    match state.with_store(|s| s.push_source(&name, &data, Some(&credential.id), Utc::now())) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => store_error_response(e),
+    }
 }

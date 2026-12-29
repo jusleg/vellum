@@ -1458,3 +1458,68 @@ fn model_capacity_preserves_in_flight_logins_and_new_clients() {
         .register_oauth_client("later", &urls, now + Duration::minutes(16))
         .unwrap();
 }
+
+#[test]
+fn model_named_sources_share_live_values_across_revisions() {
+    use serde_json::json;
+    let store = Store::open_in_memory().unwrap();
+    let now = base_time();
+    for invalid in ["", "a..b", ".a", "a.", "a/b", "A", "../file"] {
+        assert!(store.upsert_source(invalid, None).is_err());
+    }
+    store.upsert_source("office.power", Some(60)).unwrap();
+    let def = json!({"title":"Energy","body":{"type":"metric","label":"Power","value":{"source":"office.power","path":"meters.0.kw","fallback":"offline"}}});
+    let resolve = |time| {
+        let mut v = def.clone();
+        store.resolve_layout(&mut v, time).unwrap();
+        let doc: vellum_core::dsl::ScreenDoc = serde_json::from_value(v.clone()).unwrap();
+        doc.validate().unwrap();
+        v["body"]["value"].clone()
+    };
+    assert_eq!(resolve(now), "offline");
+    for slug in ["desk", "kitchen"] {
+        store
+            .upsert_screen(
+                sample_screen_input(slug, &def.to_string(), "{}", false),
+                now,
+            )
+            .unwrap();
+    }
+    store
+        .push_source("office.power", &json!({"meters":[{"kw":1.25}]}), None, now)
+        .unwrap();
+    assert_eq!(resolve(now), "1.25");
+    assert_eq!(resolve(now + Duration::seconds(60)), "1.25 (stale)");
+    assert_eq!(store.list_sources(now).unwrap()[0].screen_count, 2);
+    store
+        .upsert_screen(sample_screen_input("desk", "{}", "{}", false), now)
+        .unwrap();
+    store.delete_screen("kitchen", false).unwrap();
+    store
+        .push_source("office.power", &json!({"meters":[{"kw":2}]}), None, now)
+        .unwrap();
+    let restored = store
+        .rollback_screen("desk", 1, RevisionAuthor::Mcp, None, now)
+        .unwrap();
+    assert_eq!(restored.current_revision, 3);
+    assert_eq!(restored.definition_json, def.to_string());
+    assert_eq!(resolve(now), "2");
+    assert!(store.delete_source("office.power", now).is_err());
+    store
+        .rollback_screen("desk", 2, RevisionAuthor::Mcp, None, now)
+        .unwrap();
+    store.delete_source("office.power", now).unwrap();
+    assert!(
+        store
+            .rollback_screen("desk", 1, RevisionAuthor::Mcp, None, now)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_screen_by_slug("desk")
+            .unwrap()
+            .unwrap()
+            .current_revision,
+        4
+    );
+}

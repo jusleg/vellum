@@ -270,9 +270,49 @@ const MIGRATIONS: &[Migration] = &[
             ON oauth_pending_consent (expires_at);
     "#,
     },
+    Migration {
+        version: 5,
+        name: "0005_named_sources",
+        sql: r#"
+        CREATE TABLE sources (
+            name TEXT PRIMARY KEY,
+            data_json TEXT,
+            updated_at TEXT,
+            stale_after_secs INTEGER CHECK(stale_after_secs > 0)
+        );
+        CREATE TABLE screen_sources (
+            screen_id TEXT NOT NULL REFERENCES screens(id) ON DELETE CASCADE,
+            name TEXT NOT NULL REFERENCES sources(name) ON DELETE RESTRICT,
+            PRIMARY KEY (screen_id,name)
+        );
+        CREATE INDEX idx_screen_sources_name ON screen_sources(name);
+
+        -- Extend the token scope constraint while retaining all prior token hashes.
+        ALTER TABLE tokens RENAME TO old_tokens;
+        DROP INDEX idx_tokens_scope_active;
+        CREATE TABLE tokens (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            scope TEXT NOT NULL CHECK (scope IN ('mcp', 'webhook', 'source', 'admin')),
+            screen_slug TEXT,
+            token_hash TEXT NOT NULL UNIQUE,
+            last_used_at TEXT,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT,
+            CHECK (
+                (scope IN ('webhook','source') AND screen_slug IS NOT NULL)
+                OR (scope NOT IN ('webhook','source') AND screen_slug IS NULL)
+            )
+        );
+        CREATE INDEX idx_tokens_scope_active
+            ON tokens (scope, revoked_at);
+        INSERT INTO tokens SELECT * FROM old_tokens;
+        DROP TABLE old_tokens;
+        "#,
+    },
 ];
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -321,4 +361,25 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     }
 
     Ok(())
+}
+
+#[test]
+fn model_upgrade_from_v4_preserves_existing_token_scopes() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT,applied_at TEXT);").unwrap();
+    for m in &MIGRATIONS[..4] {
+        conn.execute_batch(m.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?1,?2,'')",
+            params![m.version, m.name],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO tokens VALUES ('id','old','webhook','desk','hash',NULL,'created',NULL)",
+    )
+    .unwrap();
+    run_migrations(&mut conn).unwrap();
+    run_migrations(&mut conn).unwrap();
+    assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM tokens WHERE scope='webhook' AND screen_slug='desk' AND token_hash='hash' AND revoked_at IS NULL)",[],|r|r.get::<_,bool>(0)).unwrap());
 }

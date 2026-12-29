@@ -711,6 +711,36 @@ async fn operational_admin_ui_dev_mode_flows_and_embedded_assets() {
         .unwrap();
     assert!(revoke_html.contains("revoked"));
 
+    srv.state
+        .store
+        .upsert_source("home.power", Some(60))
+        .unwrap();
+    let source_html = client
+        .post(format!("{}/ui/tokens", srv.base_url))
+        .form(&[
+            ("_csrf", csrf_tok.as_str()),
+            ("scope", "source"),
+            ("name", "power feed"),
+            ("screen_slug", "home.power"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(source_html.contains("vlm_src_"));
+    let page = client
+        .get(format!("{}/ui/tokens", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("home.power"));
+    assert!(!page.contains("vlm_src_"));
+
     // Screen detail page & 1-click rollback
     let now = Utc::now();
     srv.state

@@ -1,38 +1,24 @@
 # Vellum
 
-**An ultra-lightweight, AI-native TRMNL BYOS e-ink server written in Rust.**
+Run your own [TRMNL](https://usetrmnl.com/) server. Vellum renders e-ink screens in Rust, stores layouts and schedules in SQLite and serves images to stock TRMNL firmware. It runs as a single binary without a browser.
 
-Vellum is a single stripped Rust binary (`~8.5 MiB` container memory / `~19 MiB` `VmRSS`, `58.8 MB` distroless image) backed by SQLite WAL, a pure-Rust multi-resolution SVG/dither renderer (`~6–7 ms`), a built-in **MCP server** with **OAuth 2.1**, **generic OIDC** auth, and native **Prometheus** device telemetry.
+Thanks to the team behind [Terminus](https://github.com/usetrmnl/terminus), the TRMNL server that inspired Vellum. Start with Terminus if you use HTML, CSS or Liquid plugins.
 
-> Built for the [TRMNL](https://usetrmnl.com/) BYOS protocol pioneered by **[TRMNL Terminus](https://github.com/usetrmnl/terminus)**. If you want the flagship official BYOS server with the full HTML/CSS/Liquid plugin ecosystem, check out [`usetrmnl/terminus`](https://github.com/usetrmnl/terminus) first! Vellum is a minimalist, zero-browser Rust alternative built for tiny-footprint homelabs and AI-agent-authored e-ink screens.
+## Install with an agent
 
-## Have Your AI Agent Install Vellum
-
-Paste this prompt into Claude Code, Codex, Cursor, OpenCode, Antigravity, or any agent that supports [Agent Skills](https://skills.sh):
+Paste this prompt into Codex, Claude Code or another tool that supports [Agent Skills](https://skills.sh).
 
 ```text
-Install the Vellum operator skill from jusleg/vellum (`npx skills add jusleg/vellum --skill vellum`), read its instructions, and help me deploy Vellum (Docker Compose or Proxmox LXC), configure OIDC/TLS, pair my TRMNL device, and connect MCP so you can design and manage my e-ink screens.
+Install the Vellum skill with `npx skills add jusleg/vellum --skill vellum` and follow its instructions. Help me choose between Docker Compose and Proxmox LXC, set up HTTPS and OIDC, pair my TRMNL and connect MCP. Show me a preview of my first screen before saving it.
 ```
 
-You can also install the self-contained skill directly from [`skills/vellum/`](skills/vellum/SKILL.md) (bundles the Proxmox LXC installer and Grafana dashboard with zero repository dependencies):
-
-```sh
-npx skills add jusleg/vellum --skill vellum
-# or copy from a checkout:
-cp -R skills/vellum ~/.agents/skills/vellum
-```
+To install the [skill](skills/vellum/SKILL.md) yourself, run `npx skills add jusleg/vellum --skill vellum`.
 
 ## Installation guide
 
-Read the [TRMNL pairing instructions](skills/vellum/references/trmnl-pairing.md) or build the illustrated guide locally with `sh site/build.sh` and open `.artifacts/site/index.html`. The guide reuses the admin stylesheet and renderer test images.
+Read the [pairing instructions](skills/vellum/references/trmnl-pairing.md) or run `sh site/build.sh` and open `.artifacts/site/index.html` for the illustrated Docker Compose guide.
 
-[![Deploy the static guide with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fjusleg%2Fvellum)
-
-The button deploys **only the documentation**. Run the server with Docker or Proxmox so SQLite and PNGs persist between requests.
-
-## Rendered E-Ink Previews
-
-Every screen below is rendered natively in pure Rust (`resvg` + `tiny-skia` + bundled fonts, zero headless browser) to device-ready 1-bit B&W or 2-bit 4-level grayscale PNGs:
+## Screen examples
 
 | Homelab Command Center (`1872×1404`, 2-bit Grayscale) | Local Weather (`800×480`, 1-bit B&W) |
 | :---: | :---: |
@@ -40,39 +26,24 @@ Every screen below is rendered natively in pure Rust (`resvg` + `tiny-skia` + bu
 | **Infrastructure & Top Containers (`800×480`, 1-bit B&W)** | **Critical Alert Override (`800×480`, 1-bit B&W)** |
 | ![Infrastructure and Top Containers 1-bit e-ink render](crates/vellum-render/tests/golden/infra_containers_800x480_1bit.png) | ![Critical Alert Override 1-bit e-ink render](crates/vellum-render/tests/golden/alert_pin_800x480_1bit.png) |
 
-## AI Agent Skill & Built-in MCP
+## Connect an agent
 
-Once the [`skills/vellum/`](skills/vellum/SKILL.md) skill and `/mcp` are connected, your agent knows how to:
-- **Deploy & harden Vellum** via Docker Compose or Proxmox VE LXC behind Pocket ID, Authentik, Authelia, or Keycloak (`PKCE S256` + `OIDC_ALLOWED_GROUPS`), with backup/restore and Prometheus/Grafana monitoring.
-- **Pair TRMNL devices safely** (auto-provisioning via `/api/setup` or pre-registration, 1-bit B&W vs. 2-bit 4-level grayscale switching, and zero-OTA firmware protection).
-- **Author & iterate screens safely via MCP** using dry-run visual previews (`vellum_preview_screen` returns the rendered PNG before saving), revision history, and 1-click rollback.
-- **Wire up push webhooks & smart alerts** (`POST /api/webhooks/:slug` with automatic outage alert pinning and recovery clearing).
+Point your MCP client at `https://vellum.example.com/mcp` with your hostname. Sign in through OIDC and approve the permissions you need. Clients without OAuth can use a static MCP token from `/ui/tokens`. Static tokens grant access to all 17 tools.
 
-**Example prompts once connected:**
-> *"Deploy Vellum on a Debian 12 Proxmox LXC behind Pocket ID and import the Grafana dashboard."*
-> *"Design a 2-bit grayscale morning briefing dashboard using the E-Ink DSL, preview it so I can check the layout, then add it to my desk TRMNL for weekday mornings."*
-> *"Pin a critical alert on all displays whenever my nightly backup webhook reports a failure, and clear it automatically on recovery."*
+> Preview a weather screen for my desk display. After I approve it, add it to the weekday playlist between 7 and 9 am.
 
-### Built-in Streamable HTTP MCP (`/mcp`)
+## Combine live data on a screen
 
-Vellum exposes 12 native MCP tools at `POST /mcp` (`vellum_list_screens`, `vellum_get_screen`, `vellum_preview_screen`, `vellum_upsert_screen`, `vellum_push_data`, `vellum_delete_screen`, `vellum_rollback_screen`, `vellum_get_playlist`, `vellum_set_playlist`, `vellum_pin_alert`, `vellum_clear_alert`, `vellum_get_device_health`) with two authentication options:
+A screen can show the temperature from `weather.local` and power use from `home.energy`. Create each source once with `vellum_upsert_source`. Push JSON through MCP or give each sender a token for its own `POST /api/sources/{name}` endpoint.
 
-- **OAuth 2.1 + PKCE (`S256`)** (RFC 9728 / 8414 / 7591 dynamic client registration): point any OAuth-capable MCP client at `https://your-vellum-host/mcp` and approve granular scopes (`mcp:read`, `mcp:write`, `mcp:alerts`, `mcp:playlists`, with `mcp:delete` unchecked by default) via your OIDC login.
-- **Static Bearer Tokens:** mint and revoke `vlm_mcp_...` tokens on `/ui/tokens`.
+Each push replaces one source's latest reading. Every screen that uses it picks up the change on its next render. Rolling back a layout keeps the latest readings. See the [two-source example](skills/vellum/references/mcp-and-webhooks.md#named-sources).
 
-## Highlights
+## Rendering and operations
 
-- **Zero headless browser:** Pure-Rust device-driven (default `800×480`, up to `1872×1404`+) 1-bit & 2-bit PNG rendering in `< 25 ms` via `resvg` + `tiny-skia` + Atkinson, Floyd-Steinberg, Ordered, and Threshold dithering with bundled SIL OFL fonts.
-- **Four screen modes:**
-  1. **Typed E-Ink Component DSL** (JSON → SVG → crisp monochrome PNG) with guaranteed layout bounds.
-  2. **Built-in Starter Presets** (`homelab-command`, `infra-containers`, `weather` with optional built-in Open-Meteo poller).
-  3. **Sanitized Raw SVG Passthrough** (strict `roxmltree` sanitizer stripping scripts, external URIs, `<foreignObject>`, and `<use>` bombs) for AI-drawn diagrams and illustrations.
-  4. **Raster Image Passthrough** (PNG/JPEG/WebP → 1-bit or 2-bit e-ink PNG across 4 dithering modes).
-- **Drop-in TRMNL OG protocol:** `GET /api/setup`, `GET /api/display`, `POST /api/log`, `GET /screens/:hash.png` — works with stock TRMNL OG / ESP32-S3 DIY devices with **zero firmware changes** (`update_firmware: false`, `reset_firmware: false`, `firmware_url: null` enforced by type construction).
-- **Smart Scheduler (formally verified):** Priority alert pinning on outages or critical battery (with voltage hysteresis), midnight-wrapping time windows, day-of-week masks, and quiet-hours adaptive refresh rates — verified with `proptest`, `stateright`, and TLA+ (`specs/tla/Scheduler.tla`).
-- **Scoped Webhooks:** Per-screen Bearer-authenticated `POST /api/webhooks/:slug` endpoints — zero inbound reads required from Vellum to your infrastructure.
-- **Generic OIDC & Pure-Rust Admin UI:** Operational SSR (`askama`) + HTMX UI for live previews, device 1-bit/2-bit settings, battery/RSSI sparklines, playlists, alerts, tokens, and 1-click revision rollback behind any OIDC provider.
-- **Prometheus `/metrics`:** Dedicated metrics listener exposing device battery voltage, Wi-Fi RSSI, wake counts, active alerts, and render latency histograms, plus a starter [Grafana dashboard](deploy/grafana-dashboard.json).
+- Build screens with JSON components, starter presets, sanitized SVG or raster images. Vellum renders black and white or four shades of gray at the device resolution.
+- Set playlists, quiet hours and alert priorities in the admin UI. Vellum never asks the device to update or reset its firmware.
+- Send preset updates to `POST /api/webhooks/:slug`. A preset can pin an outage alert and clear it on recovery.
+- Track battery voltage, Wi-Fi signal and render time with Prometheus and the [Grafana dashboard](deploy/grafana-dashboard.json).
 
 ## Architecture
 
@@ -126,10 +97,6 @@ PROPTEST_CASES=256 cargo test --workspace
 just tla
 ```
 
-## Credits & Inspiration
-
-Huge thanks to the **[TRMNL](https://usetrmnl.com/)** team and contributors behind **[TRMNL Terminus](https://github.com/usetrmnl/terminus)** for designing an open, hackable e-ink hardware & BYOS protocol and building the flagship self-hosted TRMNL server that inspired this project. Vellum exists as a lightweight, AI-native Rust alternative that stays wire-compatible with the TRMNL BYOS device protocol — while Terminus remains the go-to choice for full HTML/CSS/Liquid plugin compatibility.
-
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)
