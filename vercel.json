@@ -1,0 +1,6 @@
+{
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "sh site/build.sh",
+  "outputDirectory": ".artifacts/site"
+}

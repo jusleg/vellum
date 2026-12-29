@@ -88,3 +88,11 @@ Reference invariant IDs verbatim in `specs/tla/`, Rust test names/comments, and 
     ```
   - `gh --attach` uploads PNG/MP4 files directly to native GitHub attachment storage and rewrites matching Markdown links in place with zero Git history bloat and no 14-day artifact expiry. External fork PRs without push access fall back to GitHub Actions artifacts (planned Phase 3).
   - Never commit walkthrough screenshots or videos to `main`.
+
+## Publishing the install guide and managing public CI
+
+Build the static guide with `sh site/build.sh`. Open `.artifacts/site/index.html` locally. Only that output directory is published. The Vercel button builds the same guide. The Rust server requires persistent storage.
+
+After the repository becomes public, select **Require approval for all external contributors** in [Actions settings](https://github.com/jusleg/vellum/settings/actions). Review the diff, including build scripts and workflow changes, before approving each fork run. Keep PRs on standard GitHub-hosted runners with read-only permissions and no deployment secrets. Superseded runs cancel automatically. Release writes are restricted to the jobs that publish images and binaries.
+
+To publish the guide, choose **GitHub Actions** in Pages settings, set the repository variable `PUBLISH_PAGES=true`, and run **Install guide** from main. Verify the gallery, prompt copy button and pairing links. Further guide changes publish on main. To stop updates, remove the variable. To remove an already published site, unpublish it in Pages settings.

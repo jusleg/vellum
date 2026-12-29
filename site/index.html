@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vellum — AI-native TRMNL BYOS e-ink server in Rust</title>
+<meta name="description" content="Vellum is an ultra-lightweight, AI-native TRMNL BYOS e-ink server written in Rust. Pure-Rust rendering, built-in MCP, OIDC, and Prometheus — no headless browser.">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<div class="dev-banner">VELLUM &nbsp;·&nbsp; ULTRA-LIGHTWEIGHT TRMNL BYOS &nbsp;·&nbsp; PURE RUST &nbsp;·&nbsp; ZERO HEADLESS BROWSER</div>
+
+<header class="topbar">
+  <a class="brand" href="./">
+    <span class="brand-title">Vellum</span>
+    <span class="brand-sub">TRMNL BYOS · Rust</span>
+  </a>
+  <nav class="nav" aria-label="Guide">
+    <a href="#start" class="active">Start</a>
+    <a href="#previews">Previews</a>
+    <a href="#docker">Docker</a>
+    <a href="#pairing">Pairing</a>
+    <a href="#mcp">MCP</a>
+    <a href="https://github.com/jusleg/vellum">GitHub</a>
+  </nav>
+</header>
+
+<main class="container">
+
+  <!-- Hero -->
+  <section class="guide-hero" id="start">
+    <span class="pill dark">Open source · MIT</span>
+    <h1>Run your own TRMNL server.</h1>
+    <p class="lede"><strong>Vellum</strong> is a single stripped Rust binary for the <a href="https://usetrmnl.com/">TRMNL</a> BYOS protocol — backed by SQLite WAL, a pure-Rust SVG and dither renderer, a built-in MCP server with OAuth 2.1, generic OIDC auth, and native Prometheus telemetry. No Chromium. No Node. No firmware changes.</p>
+    <div class="stat-row">
+      <span class="pill">~8.5 MiB at idle</span>
+      <span class="pill">58.8 MB distroless image</span>
+      <span class="pill">~6–7 ms render</span>
+      <span class="pill">800×480 → 1872×1404+</span>
+      <span class="pill">1-bit &amp; 2-bit grayscale</span>
+    </div>
+
+    <!-- Prominent agent prompt -->
+    <div class="prompt-box" id="agent">
+      <div class="prompt-head">
+        <h2>Have your AI agent install Vellum</h2>
+        <span class="pill">Fastest path</span>
+      </div>
+      <p>Paste this into Claude Code, Codex, Cursor, OpenCode, Antigravity, or any agent that supports <a href="https://skills.sh">Agent Skills</a>. Your agent installs the operator skill, then walks you through deploy, OIDC and TLS, pairing, and MCP.</p>
+      <code class="prompt-text" id="agent-prompt">Install the Vellum operator skill from jusleg/vellum (`npx skills add jusleg/vellum --skill vellum`), read its instructions, and help me deploy Vellum (Docker Compose or Proxmox LXC), configure OIDC/TLS, pair my TRMNL device, and connect MCP so you can design and manage my e-ink screens.</code>
+      <div class="actions">
+        <button class="primary" type="button" id="copy-prompt">Copy prompt</button>
+        <a class="btn" href="https://github.com/jusleg/vellum/tree/main/skills/vellum">View the skill</a>
+        <span class="copied" id="copy-note" role="status"></span>
+      </div>
+      <pre class="guide-code"><span class="comment"># Or install the skill yourself</span>
+npx skills add jusleg/vellum --skill vellum
+<span class="comment"># From a checkout:</span>
+cp -R skills/vellum ~/.agents/skills/vellum</pre>
+    </div>
+  </section>
+
+  <!-- Previews -->
+  <section class="section" id="previews">
+    <h2>Rendered e-ink previews</h2>
+    <p class="section-sub">Every screen below is rendered natively in pure Rust (<code class="inline">resvg</code> + <code class="inline">tiny-skia</code> + bundled fonts) to device-ready PNGs. These are the project's golden test images — the same output your display receives.</p>
+    <div class="grid-screens gallery">
+      <article class="card">
+        <div class="eink-frame"><img src="images/homelab_command_1872x1404_2bit.png" alt="Homelab Command Center, 1872×1404 2-bit grayscale e-ink render" loading="lazy"></div>
+        <div class="card-body">
+          <h3 class="card-title">Homelab Command Center</h3>
+          <div class="card-meta"><span>1872×1404</span><span class="pill">2-bit grayscale</span></div>
+          <p>High-resolution 4-level grayscale dashboard. Vellum renders to whatever dimensions your panel reports.</p>
+        </div>
+      </article>
+      <article class="card">
+        <div class="eink-frame"><img src="images/weather_800x480_1bit.png" alt="Local Weather, 800×480 1-bit e-ink render" loading="lazy"></div>
+        <div class="card-body">
+          <h3 class="card-title">Local Weather</h3>
+          <div class="card-meta"><span>800×480</span><span class="pill">1-bit B&amp;W</span></div>
+          <p>Built-in weather preset with an optional Open-Meteo poller. No API key needed.</p>
+        </div>
+      </article>
+      <article class="card">
+        <div class="eink-frame"><img src="images/infra_containers_800x480_1bit.png" alt="Infrastructure and Top Containers, 800×480 1-bit e-ink render" loading="lazy"></div>
+        <div class="card-body">
+          <h3 class="card-title">Infrastructure &amp; Top Containers</h3>
+          <div class="card-meta"><span>800×480</span><span class="pill">1-bit B&amp;W</span></div>
+          <p>Starter preset fed by scoped push webhooks — Vellum never needs inbound access to your infrastructure.</p>
+        </div>
+      </article>
+      <article class="card">
+        <div class="eink-frame"><img src="images/alert_pin_800x480_1bit.png" alt="Critical Alert Override, 800×480 1-bit e-ink render" loading="lazy"></div>
+        <div class="card-body">
+          <h3 class="card-title">Critical Alert Override</h3>
+          <div class="card-meta"><span>800×480</span><span class="pill critical">Alert pin</span></div>
+          <p>Outages and critical battery pin an alert over the playlist, then clear automatically on recovery.</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- Why Vellum -->
+  <section class="section" id="why">
+    <h2>Why Vellum</h2>
+    <p class="section-sub">A minimalist, zero-browser alternative for tiny-footprint homelabs and agent-authored screens. If you want the flagship official server with the full HTML, CSS, and Liquid plugin ecosystem, start with <a href="https://github.com/usetrmnl/terminus">TRMNL Terminus</a> — Vellum stays wire-compatible either way.</p>
+    <div class="panel">
+      <ul class="feature-list">
+        <li><h3>Zero headless browser</h3><p>Pure-Rust 1-bit and 2-bit PNG rendering in under 25&nbsp;ms via <code class="inline">resvg</code> and <code class="inline">tiny-skia</code>, with Atkinson, Floyd–Steinberg, Ordered, and Threshold dithering and bundled SIL OFL fonts.</p></li>
+        <li><h3>Four screen modes</h3><p>Typed E-Ink Component DSL (JSON → SVG → PNG), built-in starter presets, sanitized raw SVG passthrough for AI-drawn diagrams, and raster image passthrough (PNG, JPEG, WebP).</p></li>
+        <li><h3>Drop-in TRMNL protocol</h3><p><code class="inline">GET /api/setup</code>, <code class="inline">GET /api/display</code>, <code class="inline">POST /api/log</code>, and <code class="inline">GET /screens/:hash.png</code> — works with stock TRMNL OG and ESP32-S3 DIY devices with zero firmware changes.</p></li>
+        <li><h3>Verified smart scheduler</h3><p>Alert pinning, midnight-wrapping time windows, day-of-week masks, and quiet-hours refresh rates — checked with <code class="inline">proptest</code>, <code class="inline">stateright</code>, and TLA+.</p></li>
+        <li><h3>OIDC admin UI + metrics</h3><p>Pure-Rust SSR and HTMX UI for previews, playlists, tokens, and 1-click rollback behind any OIDC provider, plus Prometheus <code class="inline">/metrics</code> and a starter Grafana dashboard.</p></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- Docker -->
+  <section class="section" id="docker">
+    <h2>Run it with Docker</h2>
+    <p class="section-sub">The distroless image holds only the stripped binary, bundled fonts, and embedded UI — no shell, no Node, no browser. The example sets a 64&nbsp;MiB memory limit.</p>
+    <div class="panel">
+      <h2>Docker Compose (recommended)</h2>
+      <ol class="steps">
+        <li><span class="step-num">1</span><div><h3>Copy the example compose file</h3>
+          <pre class="guide-code">git clone https://github.com/jusleg/vellum.git
+cd vellum
+cp deploy/compose.example.yaml compose.yaml</pre>
+          <p>Prebuilt images publish to <code class="inline">ghcr.io/jusleg/vellum:latest</code> on tagged releases. Before a tag exists, build locally with <code class="inline">docker build -f deploy/Dockerfile -t vellum:local .</code> and set <code class="inline">image: vellum:local</code>.</p></div></li>
+        <li><span class="step-num">2</span><div><h3>Set your URLs and OIDC credentials</h3>
+          <p>Edit <code class="inline">compose.yaml</code>: set <code class="inline">VELLUM_PUBLIC_BASE_URL</code> to your HTTPS domain, <code class="inline">VELLUM_DEVICE_BASE_URL</code> to the LAN address your display can reach (for example <code class="inline">http://192.0.2.10:2300</code>), <code class="inline">VELLUM_TIMEZONE</code> to your IANA timezone, and your <code class="inline">OIDC_*</code> values. Register <code class="inline">https://vellum.example.com/auth/callback</code> with your provider using your actual hostname. Set the allowed group to one your account belongs to. Put secrets in an adjacent <code class="inline">.env</code> file and run <code class="inline">chmod 600 .env</code> — never commit it.</p></div></li>
+        <li><span class="step-num">3</span><div><h3>Start and verify</h3>
+          <pre class="guide-code">docker compose up -d
+curl -fsS http://127.0.0.1:2300/up</pre>
+          <p>Then open the UI in a browser and complete a real OIDC login. <code class="inline">/up</code> returns 200 even with empty OIDC settings, so the login is the real check. Route your reverse proxy to port <code class="inline">2300</code> only — never expose the metrics port <code class="inline">9102</code> publicly.</p></div></li>
+      </ol>
+      <div class="callout"><strong>Other install paths</strong> On Proxmox VE, run <code class="inline">CTID=210 BRIDGE=vmbr0 STORAGE=local-lvm ./deploy/proxmox-lxc.sh</code> as root. For local development only: <code class="inline">VELLUM_BIND_ADDR=127.0.0.1:2300 VELLUM_AUTH_MODE=none cargo run -p vellum-server</code>.</div>
+    </div>
+  </section>
+
+  <!-- Pairing -->
+  <section class="section" id="pairing">
+    <h2>Pair your TRMNL</h2>
+    <p class="section-sub">Vellum speaks the stock TRMNL OG BYOS protocol, so pairing needs no firmware modifications. Every <code class="inline">/api/display</code> response hardcodes <code class="inline">"update_firmware": false</code>, <code class="inline">"reset_firmware": false</code>, and <code class="inline">"firmware_url": null</code> — Vellum can never push firmware to your display.</p>
+    <div class="callout"><strong>Choose your method first</strong> Stock firmware only asks for a Custom Server URL and fetches its key itself — use Method A and do <em>not</em> pre-register the MAC, or setup returns <code class="inline">409 Conflict</code>. Custom or DIY firmware that accepts a manual API key should use Method B, so device setup stays off permanently.</div>
+    <div class="two-col" style="margin-top:18px">
+      <div class="panel" style="margin-bottom:0">
+        <h2>Method A — Stock TRMNL</h2>
+        <p><span class="pill dark">Auto-provisioning</span></p>
+        <ol class="steps" style="margin-top:10px">
+          <li><span class="step-num">1</span><div><h3>Temporarily allow setup</h3><p>Set <code class="inline">VELLUM_ALLOW_DEVICE_SETUP=true</code> and apply it with <code class="inline">docker compose up -d</code>. Note that <code class="inline">docker compose restart</code> does not reload env changes.</p></div></li>
+          <li><span class="step-num">2</span><div><h3>Point the device at Vellum</h3><p>Put the TRMNL into Wi-Fi setup portal mode and set <strong>Custom Server</strong> to your <code class="inline">VELLUM_DEVICE_BASE_URL</code>, then save.</p></div></li>
+          <li><span class="step-num">3</span><div><h3>Let it provision itself</h3><p>On first boot the device calls <code class="inline">GET /api/setup</code>, receives its API key and a welcome screen, and starts polling <code class="inline">/api/display</code>.</p></div></li>
+          <li><span class="step-num">4</span><div><h3>Confirm and tune</h3><p>Check the device appears under <code class="inline">/ui/devices</code>, then set its name, dimensions, bit depth (1-bit B&amp;W or 2-bit grayscale), and timezone.</p></div></li>
+          <li><span class="step-num">5</span><div><h3>Close setup again</h3><p>Immediately set <code class="inline">VELLUM_ALLOW_DEVICE_SETUP=false</code> and re-apply, so no one else can register a rogue device.</p></div></li>
+        </ol>
+      </div>
+      <div class="panel" style="margin-bottom:0">
+        <h2>Method B — DIY / manual key</h2>
+        <p><span class="pill">Pre-register in UI</span></p>
+        <ol class="steps" style="margin-top:10px">
+          <li><span class="step-num">1</span><div><h3>Register the device</h3><p>In <code class="inline">/ui/devices</code>, enter a name, MAC address (<code class="inline">AA:BB:CC:DD:EE:FF</code>), dimensions (default <code class="inline">800×480</code>), bit depth, and timezone.</p></div></li>
+          <li><span class="step-num">2</span><div><h3>Save the one-time key</h3><p>Click <strong>Register Device</strong> and copy the API key right away — Vellum stores only its SHA-256 hash and cannot show it again.</p></div></li>
+          <li><span class="step-num">3</span><div><h3>Configure your firmware</h3><p>Set the Custom Server URL and that API key in your firmware, and let it poll.</p></div></li>
+        </ol>
+        <div class="callout"><strong>Empty playlist at first</strong> New devices show a built-in fallback screen until you enable at least one screen in <code class="inline">/ui/devices</code> or via MCP.</div>
+      </div>
+    </div>
+    <div class="panel" style="margin-top:18px">
+      <h2>Check it by hand</h2>
+      <p style="font-size:13px;color:var(--muted);line-height:1.6;margin:0">Simulate a device poll. You should get an <code class="inline">image_url</code> ending in a content-hash PNG, a <code class="inline">refresh_rate</code>, and both firmware flags set to <code class="inline">false</code>.</p>
+      <pre class="guide-code">curl -fsS http://192.0.2.10:2300/api/display \
+  -H "Access-Token: &lt;device-api-key&gt;" \
+  -H "ID: AA:BB:CC:DD:EE:FF" \
+  -H "Battery-Voltage: 3.92" -H "RSSI: -58" \
+  -H "Width: 800" -H "Height: 480"</pre>
+      <p style="font-size:13px;color:var(--muted);line-height:1.6;margin:12px 0 0">Next, shape the rotation in <code class="inline">/ui/devices</code>: time windows (midnight wrap works, so 22 → 6 means overnight), quiet hours that stretch refresh to save battery, and playlists your agent can also set through MCP.</p>
+    </div>
+  </section>
+
+  <!-- MCP -->
+  <section class="section" id="mcp">
+    <h2>Let your agent run the screens</h2>
+    <p class="section-sub">Vellum exposes 12 MCP tools at <code class="inline">POST /mcp</code>. Connect with OAuth 2.1 + PKCE through your OIDC login and approve only the scopes you want (<code class="inline">mcp:read</code>, <code class="inline">mcp:write</code>, <code class="inline">mcp:alerts</code>, <code class="inline">mcp:playlists</code>, <code class="inline">mcp:delete</code>), or mint a static <code class="inline">vlm_mcp_…</code> bearer token under <code class="inline">/ui/tokens</code>. Previews come back as rendered PNGs before anything is saved, and screen edits keep the latest 50 revisions. Webhooks and weather polls replace live data without adding revisions.</p>
+    <div class="panel">
+      <h2>Tools your agent gets</h2>
+      <div class="tool-list">
+        <span class="pill">vellum_list_screens</span><span class="pill">vellum_get_screen</span><span class="pill">vellum_preview_screen</span><span class="pill">vellum_upsert_screen</span><span class="pill">vellum_push_data</span><span class="pill">vellum_delete_screen</span><span class="pill">vellum_rollback_screen</span><span class="pill">vellum_get_playlist</span><span class="pill">vellum_set_playlist</span><span class="pill">vellum_pin_alert</span><span class="pill">vellum_clear_alert</span><span class="pill">vellum_get_device_health</span>
+      </div>
+      <blockquote class="example">“Design a 2-bit grayscale morning briefing dashboard using the E-Ink DSL, preview it so I can check the layout, then add it to my desk TRMNL for weekday mornings.”</blockquote>
+      <blockquote class="example">“Pin a critical alert on all displays whenever my nightly backup webhook reports a failure, and clear it automatically on recovery.”</blockquote>
+      <div class="actions">
+        <a class="btn primary" href="#agent">Copy the agent prompt</a>
+        <a class="btn" href="https://github.com/jusleg/vellum">Read the README on GitHub</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Credits -->
+  <section class="section" id="credits">
+    <h2>Credits</h2>
+    <div class="panel">
+      <p style="margin:0;font-size:13.5px;line-height:1.7">Huge thanks to the <a href="https://usetrmnl.com/"><strong>TRMNL</strong></a> team and the contributors behind <a href="https://github.com/usetrmnl/terminus"><strong>TRMNL Terminus</strong></a> for designing an open, hackable e-ink hardware and BYOS protocol — and for building the flagship self-hosted server that inspired this project. Vellum exists as a lightweight, AI-native Rust alternative that stays wire-compatible with the TRMNL BYOS device protocol, while Terminus remains the go-to choice for full HTML, CSS, and Liquid plugin compatibility.</p>
+      <p style="margin:10px 0 0;font-size:13px;color:var(--muted);line-height:1.7">Architecture, protocol, and security details live in <a href="https://github.com/jusleg/vellum/blob/main/SPEC.md">SPEC.md</a>. Vellum is MIT licensed.</p>
+    </div>
+  </section>
+
+  <footer class="site-footer">
+    <div class="footer-row">
+      <span><strong>VELLUM</strong> · AI-native TRMNL BYOS in Rust · MIT</span>
+      <span><a href="https://github.com/jusleg/vellum">GitHub</a> · <a href="https://github.com/jusleg/vellum/blob/main/SPEC.md">SPEC</a> · <a href="https://usetrmnl.com/">TRMNL</a> · <a href="https://github.com/usetrmnl/terminus">Terminus</a></span>
+    </div>
+    <p style="margin:8px 0 0">Wire-compatible with the TRMNL BYOS device protocol. Not affiliated with TRMNL. This site reuses the Vellum admin UI stylesheet, so what you see here is what the app looks like.</p>
+  </footer>
+
+</main>
+<script>
+document.getElementById('copy-prompt').addEventListener('click', async function () {
+  var text = document.getElementById('agent-prompt').textContent.trim();
+  var note = document.getElementById('copy-note');
+  try { await navigator.clipboard.writeText(text); note.textContent = 'Copied — paste it into your agent.'; }
+  catch (e) { note.textContent = 'Copy failed — select the prompt text manually.'; }
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+name: Install guide
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - site/**
+      - web/style.css
+      - crates/vellum-render/tests/golden/**
+      - .github/workflows/pages.yml
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh site/build.sh
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .artifacts/site
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private == false && vars.PUBLISH_PAGES == 'true'
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

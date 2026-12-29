@@ -22,6 +22,14 @@ npx skills add jusleg/vellum --skill vellum
 cp -R skills/vellum ~/.agents/skills/vellum
 ```
 
+## Installation guide
+
+Read the [TRMNL pairing instructions](skills/vellum/references/trmnl-pairing.md) or build the illustrated guide locally with `sh site/build.sh` and open `.artifacts/site/index.html`. The guide reuses the admin stylesheet and renderer test images.
+
+[![Deploy the static guide with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fjusleg%2Fvellum)
+
+The button deploys **only the documentation**. Run the server with Docker or Proxmox so SQLite and PNGs persist between requests.
+
 ## Rendered E-Ink Previews
 
 Every screen below is rendered natively in pure Rust (`resvg` + `tiny-skia` + bundled fonts, zero headless browser) to device-ready 1-bit B&W or 2-bit 4-level grayscale PNGs:
