@@ -4,8 +4,8 @@ use std::time::Duration as StdDuration;
 
 use askama::Template;
 use axum::extract::{Form, Query, State};
-use axum::http::header::{CACHE_CONTROL, PRAGMA};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, PRAGMA};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -275,6 +275,7 @@ async fn handle_authorize_get(
         })
         .collect();
 
+    let csp = oauth_consent_csp(&redirect_uri);
     let tmpl = OAuthConsentTemplate {
         page_title: format!("Authorize {}", client.client_name),
         active_nav: "tokens",
@@ -290,12 +291,18 @@ async fn handle_authorize_get(
     };
 
     match tmpl.render() {
-        Ok(html) => (
-            StatusCode::OK,
-            [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")],
-            Html(html),
-        )
-            .into_response(),
+        Ok(html) => {
+            let mut resp = (
+                StatusCode::OK,
+                [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")],
+                Html(html),
+            )
+                .into_response();
+            if let Some(val) = csp {
+                resp.headers_mut().insert(CONTENT_SECURITY_POLICY, val);
+            }
+            resp
+        }
         Err(err) => {
             tracing::error!(error = %err, "failed rendering oauth_consent.html");
             (StatusCode::INTERNAL_SERVER_ERROR, "template render failed").into_response()
@@ -644,6 +651,35 @@ fn validate_authorize_params(
     Ok((client, ruri.to_owned(), challenge.to_owned()))
 }
 
+/// Builds a strict CSP for `/oauth/authorize` that keeps `form-action` locked to `'self'`
+/// plus the single validated client `redirect_uri` origin (for `http`/`https`) or scheme
+/// (for native custom-scheme callbacks) so Chromium allows the `POST -> 303` OAuth redirect.
+fn oauth_consent_csp(redirect_uri: &str) -> Option<HeaderValue> {
+    let parsed = reqwest::Url::parse(redirect_uri).ok()?;
+    let target_source = match parsed.scheme() {
+        "http" | "https" => {
+            let origin = parsed.origin().ascii_serialization();
+            if origin == "null" {
+                return None;
+            }
+            origin
+        }
+        scheme
+            if !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            format!("{scheme}:")
+        }
+        _ => return None,
+    };
+    let policy = format!(
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self' {target_source}; frame-ancestors 'none'"
+    );
+    HeaderValue::from_str(&policy).ok()
+}
+
 fn redirect_with_params(base_uri: &str, params: &[(&str, &str)]) -> Response {
     let Ok(mut url) = reqwest::Url::parse(base_uri) else {
         return (StatusCode::BAD_REQUEST, "invalid redirect_uri").into_response();
@@ -656,7 +692,11 @@ fn redirect_with_params(base_uri: &str, params: &[(&str, &str)]) -> Response {
             }
         }
     }
-    Redirect::to(url.as_str()).into_response()
+    let mut resp = Redirect::to(url.as_str()).into_response();
+    if let Some(val) = oauth_consent_csp(base_uri) {
+        resp.headers_mut().insert(CONTENT_SECURITY_POLICY, val);
+    }
+    resp
 }
 
 fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {

@@ -217,11 +217,13 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
         .unwrap();
     assert_eq!(consent_page.status(), StatusCode::OK);
     assert_eq!(consent_page.headers()["x-frame-options"], "DENY");
+    let csp = consent_page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"));
     assert!(
-        consent_page.headers()["content-security-policy"]
-            .to_str()
-            .unwrap()
-            .contains("frame-ancestors 'none'")
+        csp.contains("form-action 'self' http://127.0.0.1:43210"),
+        "OAuth consent CSP must allow registered redirect origin for Chromium POST->303: {csp}"
     );
     let consent_html = consent_page.text().await.unwrap();
     assert!(consent_html.contains("Authorize Claude Desktop"));

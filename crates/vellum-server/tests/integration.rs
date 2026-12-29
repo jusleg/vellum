@@ -182,6 +182,40 @@ async fn health_setup_and_dedicated_metrics_isolation() {
     assert_eq!(img.headers()["content-type"], "image/png");
     let png_bytes = img.bytes().await.unwrap();
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Calling /api/setup again for an already-registered MAC (e.g. pre-registered in UI or
+    // factory-reset TRMNL) re-pairs cleanly by rotating the API key while preserving settings.
+    let first_key = body["api_key"].as_str().unwrap().to_owned();
+    let first_friendly = body["friendly_id"].as_str().unwrap().to_owned();
+    let repair = enabled
+        .client
+        .get(format!("{}/api/setup", enabled.app_url))
+        .header("ID", "AA:BB:CC:DD:EE:02")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repair.status(), StatusCode::OK);
+    let repair_body: Value = repair.json().await.unwrap();
+    let rotated_key = repair_body["api_key"].as_str().unwrap().to_owned();
+    assert_ne!(rotated_key, first_key);
+    assert_eq!(repair_body["friendly_id"], first_friendly);
+    // Old key is revoked; rotated key authenticates /api/display cleanly.
+    let old_disp = enabled
+        .client
+        .get(format!("{}/api/display", enabled.app_url))
+        .header("Access-Token", &first_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_disp.status(), StatusCode::UNAUTHORIZED);
+    let new_disp = enabled
+        .client
+        .get(format!("{}/api/display", enabled.app_url))
+        .header("Access-Token", &rotated_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_disp.status(), StatusCode::OK);
 }
 
 #[tokio::test]

@@ -167,6 +167,15 @@
         <button type="submit" class="primary" data-testid="btn-save-playlist-{{ dev.mac }}">Save Playlist &amp; Quiet Hours</button>
       </div>
     </form>
+
+    <details style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
+      <summary class="mono" style="cursor:pointer;font-size:12px;color:var(--muted)">Danger zone: delete device</summary>
+      <form method="post" action="/ui/devices/{{ dev.id }}/delete" data-testid="form-delete-device-{{ dev.mac }}" style="margin-top:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <span style="font-size:12px;color:var(--muted)">Removes this device, its playlist, and telemetry history. Re-pair via /api/setup anytime.</span>
+        <button type="submit" class="danger" data-testid="btn-delete-device-{{ dev.mac }}">Delete Device</button>
+      </form>
+    </details>
   </section>
   {% endfor %}
 {% endif %}

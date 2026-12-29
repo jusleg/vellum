@@ -389,6 +389,91 @@ impl Store {
         })
     }
 
+    /// Idempotent pairing path for `GET /api/setup` while `VELLUM_ALLOW_DEVICE_SETUP=true`:
+    /// if a device with `input.mac` already exists (e.g. pre-registered in `/ui/devices` or
+    /// factory-reset), rotates its `api_key_hash` and returns the new one-time API key while
+    /// preserving its name, display dimensions, bit depth, timezone, and playlist.
+    pub fn register_or_repair_device(
+        &self,
+        input: RegisterDeviceInput,
+        now: DateTime<Utc>,
+    ) -> Result<RegisteredDevice, StoreError> {
+        let mac = normalize_mac(&input.mac);
+        if mac.is_empty()
+            || mac.len() > 64
+            || !mac
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-'))
+        {
+            return Err(StoreError::InvalidInput(
+                "device MAC address must be 1..=64 hex/colon/hyphen characters".to_owned(),
+            ));
+        }
+
+        let existing = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let found = tx
+                .query_row(
+                    "SELECT id, mac, name, friendly_id, width, height, bit_depth, timezone,
+                            default_refresh_secs, quiet_start_hour, quiet_end_hour, quiet_refresh_secs,
+                            last_seen_at, created_at
+                     FROM devices
+                     WHERE mac = ?1",
+                    params![mac],
+                    row_to_device,
+                )
+                .optional()?;
+            if let Some(device) = found {
+                let api_key = generate_secret_token("vlm_dev_");
+                let api_key_hash = sha256_hex(api_key.as_bytes());
+                tx.execute(
+                    "UPDATE devices SET api_key_hash = ?1 WHERE id = ?2",
+                    params![api_key_hash, device.id],
+                )?;
+                let playlist_id: String = tx.query_row(
+                    "SELECT id FROM playlists WHERE device_id = ?1 LIMIT 1",
+                    params![device.id],
+                    |row| row.get(0),
+                )?;
+                tx.commit()?;
+                Some(RegisteredDevice {
+                    device,
+                    api_key,
+                    playlist_id,
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(repaired) = existing {
+            return Ok(repaired);
+        }
+        self.register_device(input, now)
+    }
+
+    /// Permanently deletes a device and its cascaded playlists, telemetry, and device-scoped alerts.
+    pub fn delete_device(&self, device_id: &str) -> Result<String, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(name): Option<String> = tx
+            .query_row(
+                "SELECT name FROM devices WHERE id = ?1",
+                params![device_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            return Err(StoreError::NotFound(format!(
+                "device '{device_id}' not found"
+            )));
+        };
+        tx.execute("DELETE FROM devices WHERE id = ?1", params![device_id])?;
+        tx.commit()?;
+        Ok(name)
+    }
+
     pub fn find_device_by_mac(&self, mac: &str) -> Result<Option<Device>, StoreError> {
         let normalized = normalize_mac(mac);
         let conn = self.lock()?;

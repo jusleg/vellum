@@ -167,11 +167,16 @@ async fn handle_setup(
 
     let now = Utc::now();
     let input = RegisterDeviceInput::new(mac.clone(), format!("TRMNL {mac}"));
-    let registered = match state.with_store(|store| store.register_device(input, now)) {
+    let registered = match state.with_store(|store| store.register_or_repair_device(input, now)) {
         Ok(reg) => reg,
-        Err(StoreError::Conflict(msg)) => return json_error(StatusCode::CONFLICT, &msg),
         Err(err) => return store_error_response(err),
     };
+    tracing::info!(
+        mac = %registered.device.mac,
+        friendly_id = %registered.device.friendly_id,
+        device_name = %registered.device.name,
+        "device paired via /api/setup"
+    );
 
     let resp = SetupResponse {
         status: 200,

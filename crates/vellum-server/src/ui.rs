@@ -47,6 +47,7 @@ pub fn ui_router() -> Router<Arc<AppState>> {
             "/ui/devices/{id}/settings",
             post(handle_update_device_settings),
         )
+        .route("/ui/devices/{id}/delete", post(handle_delete_device))
         .route("/ui/devices/{id}/playlist", post(handle_save_playlist))
         .route("/ui/tokens", get(handle_tokens))
         .route("/ui/tokens", post(handle_create_token))
@@ -699,6 +700,25 @@ async fn handle_update_device_settings(
                 dev.height,
                 dev.bit_depth.as_u8()
             )),
+            None,
+        ),
+        Err(err) => redirect_flash("/ui/devices", None, Some(&err.to_string())),
+    }
+}
+
+async fn handle_delete_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    if let Err(resp) = require_admin_post(&state, &headers, Some(&form.csrf)) {
+        return resp;
+    }
+    match state.with_store(|store| store.delete_device(&device_id)) {
+        Ok(name) => redirect_flash(
+            "/ui/devices",
+            Some(&format!("Deleted device '{name}'")),
             None,
         ),
         Err(err) => redirect_flash("/ui/devices", None, Some(&err.to_string())),

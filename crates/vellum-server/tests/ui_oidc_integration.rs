@@ -1017,4 +1017,26 @@ async fn device_settings_ui_switches_live_display_from_1bit_to_2bit() {
         .unwrap()
         .unwrap();
     assert_eq!(reset_dev.timezone, None);
+
+    // 7. Delete device via /ui/devices/{id}/delete removes device and cascaded playlist
+    let del_html = client
+        .post(format!(
+            "{}/ui/devices/{}/delete",
+            srv.base_url, reg.device.id
+        ))
+        .form(&[("_csrf", csrf_tok.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(del_html.contains("Deleted device"));
+    assert!(
+        srv.state
+            .store
+            .get_device_by_id(&reg.device.id)
+            .unwrap()
+            .is_none()
+    );
 }
