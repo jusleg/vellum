@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
-use vellum_core::types::{RenderTarget, ScreenKind};
+use vellum_core::types::RenderTarget;
 use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 
 use crate::config::WeatherConfig;
@@ -19,6 +19,7 @@ pub fn spawn_weather_poller(
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("vellum-weather-poller/0.1")
             .build()
         {
@@ -40,7 +41,7 @@ pub fn spawn_weather_poller(
 }
 
 async fn poll_once(
-    state: &AppState,
+    state: &Arc<AppState>,
     client: &reqwest::Client,
     cfg: &WeatherConfig,
 ) -> anyhow::Result<()> {
@@ -60,22 +61,22 @@ async fn poll_once(
     let data_json = serde_json::to_string(&payload)?;
     let now = Utc::now();
 
-    // Only update if the "weather" slug is still the built-in weather preset (avoid
-    // overwriting a user-repurposed screen that happens to reuse the "weather" slug).
-    let Some(screen) = state.store.get_screen_by_slug("weather")? else {
+    // Atomically verify & update only if "weather" is still the built-in weather preset.
+    let Some(updated) = state.with_store(|store| {
+        store.apply_webhook_push_if_preset("weather", "weather", &data_json, now)
+    })?
+    else {
         return Ok(());
     };
-    if screen.kind != ScreenKind::Preset || screen.preset_name.as_deref() != Some("weather") {
-        return Ok(());
-    }
-    let updated = state.store.apply_webhook_push("weather", &data_json, now)?;
     let preview_target = RenderTarget {
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
         bit_depth: updated.screen.bit_depth,
         dither: updated.screen.dither,
     };
-    let _ = state.ensure_screen_png(&updated.screen, preview_target, now, true)?;
+    let _ = state
+        .ensure_screen_png_async(updated.screen, preview_target, now, true)
+        .await?;
     tracing::info!(location = %cfg.location_name, "updated weather screen from Open-Meteo");
     Ok(())
 }
@@ -262,7 +263,7 @@ fn map_open_meteo_to_preset(resp: &OpenMeteoResponse, cfg: &WeatherConfig) -> se
             "temperature_2m_min": daily_min,
             "precipitation_probability_max": daily_precip,
         },
-        "updated_at": Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
+        "updated_at": resp.current.time,
     })
 }
 

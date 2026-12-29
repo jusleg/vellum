@@ -243,15 +243,19 @@ On `GET /api/display` for device `D` at resolved local wall-clock time `T`:
 
 ---
 
+### Live data and history
+
+Keep the newest 50 snapshots per screen on revision writes and the newest 2,000 telemetry rows per device on insert. Revision numbers continue increasing after pruning. Rollback restores both definition and captured data. Webhooks replace the entire live payload. The optional Open-Meteo poller updates only the built-in weather preset at slug `weather`. Presets consume the payload, while DSL, SVG and raster screens render their definition. Cache cleanup periodically removes stale render mappings and unreferenced PNGs.
+
 ## 9. Generic OIDC & Embedded Admin UI
 
 - **Auth (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ALLOWED_GROUPS`):**
   - Discovers `.well-known/openid-configuration` at startup/on-demand.
   - Callback URI is `<VELLUM_PUBLIC_BASE_URL>/auth/callback` (whereas `VELLUM_DEVICE_BASE_URL`, falling back to `VELLUM_PUBLIC_BASE_URL`, is used for device-facing `image_url` responses in `/api/setup` and `/api/display`).
-  - Authorization Code flow with **PKCE `S256`**, `state`, and `nonce` persisted in `oidc_pending_auth` (single-use).
+  - Authorization Code flow with **PKCE `S256`**, `state`, and `nonce` persisted in `oidc_pending_auth` (single-use). The callback requires a matching short-lived HttpOnly browser cookie.
   - Validates ID token / userinfo, enforces `OIDC_ALLOWED_GROUPS` (comma-separated, e.g. `admins`) if non-empty.
   - Issues an opaque CSPRNG `HttpOnly; Secure; SameSite=Lax` session cookie stored SHA-256 hashed in `oidc_sessions.token_hash`.
-  - When `VELLUM_AUTH_MODE=none` (dev only), bypasses OIDC with a prominent banner.
+  - When `VELLUM_AUTH_MODE=none` (dev only), bypasses OIDC with a prominent banner. Non-loopback binds require explicit VELLUM_ALLOW_UNSAFE_NO_AUTH_BIND=true. Login, client registration, token and setup limits use the TCP peer IP, shared by clients behind the same proxy.
 - **Admin UI (`/` — planned Phase 3):**
   - Pure-Rust server-rendered HTML (`askama` compile-time-checked templates in `crates/vellum-server/templates/`) + static CSS/HTMX/JS assets in `web/` embedded via `rust-embed`, with zero Node.js build toolchain.
   - Focused on operations & inspection (day-to-day screen authoring lives in `/mcp`): Live e-ink preview gallery, delete/enable/reorder playlist & time-window settings, Active Alerts banner + clear button, Device Health (battery voltage & RSSI sparklines), Webhook & MCP Token manager, and Screen Revision history with 1-click rollback.

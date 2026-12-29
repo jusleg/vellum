@@ -290,13 +290,24 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. GET /auth/login redirects to IdP with PKCE S256 + state + nonce
+    // 2. GET /auth/login redirects to IdP with PKCE S256 + state + nonce + Login-CSRF binding cookie
     let r = client
         .get(format!("{}/auth/login", srv.base_url))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let login_binding_cookie = r
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("vellum_oidc_login="))
+        .expect("missing vellum_oidc_login binding cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let auth_loc = r.headers()["location"].to_str().unwrap().to_owned();
     let params = parse_query_params(&auth_loc);
     assert_eq!(
@@ -319,8 +330,8 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
         },
     );
 
-    // 3. Callback exchanges code + PKCE verifier, validates RS256 ID token + groups, sets cookie
-    let cb = client
+    // 2b. Callback WITHOUT the browser-bound login cookie MUST be rejected (Login CSRF defense)
+    let login_csrf = client
         .get(format!(
             "{}/auth/callback?code={code}&state={state_param}",
             srv.base_url
@@ -328,9 +339,28 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
         .send()
         .await
         .unwrap();
+    assert_eq!(login_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 3. Callback with matching login binding cookie exchanges code + PKCE verifier, validates
+    //    RS256 ID token + groups, sets session cookie, and clears binding cookie
+    let cb = client
+        .get(format!(
+            "{}/auth/callback?code={code}&state={state_param}",
+            srv.base_url
+        ))
+        .header("cookie", &login_binding_cookie)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(cb.status(), StatusCode::FOUND);
-    let set_cookie = cb.headers()["set-cookie"].to_str().unwrap().to_owned();
-    assert!(set_cookie.contains("vellum_session="));
+    let set_cookie = cb
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("vellum_session="))
+        .expect("missing vellum_session set-cookie")
+        .to_owned();
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Lax"));
     let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
@@ -341,12 +371,13 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
             "{}/auth/callback?code={code}&state={state_param}",
             srv.base_url
         ))
+        .header("cookie", &login_binding_cookie)
         .send()
         .await
         .unwrap();
     assert_eq!(replay.status(), StatusCode::FORBIDDEN);
 
-    // 5. Authenticated GET / returns 200 with admin's name and NO dev-mode bypass banner
+    // 5. Authenticated GET / returns 200 with Cache-Control: no-store, tightened CSP, and admin's name
     let dash = client
         .get(format!("{}/", srv.base_url))
         .header("cookie", &cookie_pair)
@@ -354,6 +385,11 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
         .await
         .unwrap();
     assert_eq!(dash.status(), StatusCode::OK);
+    assert_eq!(dash.headers()["cache-control"], "no-store");
+    let csp = dash.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("object-src 'none'"));
+    assert!(csp.contains("base-uri 'none'"));
+    assert!(csp.contains("form-action 'self'"));
     let html = dash.text().await.unwrap();
     assert!(html.contains("Alex Admin"));
     assert!(!html.contains("VELLUM_AUTH_MODE=none"));
@@ -438,6 +474,17 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
         .send()
         .await
         .unwrap();
+    let bind2 = r2
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("vellum_oidc_login="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let p2 = parse_query_params(r2.headers()["location"].to_str().unwrap());
     idp.codes.lock().unwrap().insert(
         "code-bad-nonce".to_owned(),
@@ -453,6 +500,7 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
             "{}/auth/callback?code=code-bad-nonce&state={}",
             srv.base_url, p2["state"]
         ))
+        .header("cookie", &bind2)
         .send()
         .await
         .unwrap();
@@ -465,6 +513,17 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
         .send()
         .await
         .unwrap();
+    let bind3 = r3
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("vellum_oidc_login="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let p3 = parse_query_params(r3.headers()["location"].to_str().unwrap());
     idp.codes.lock().unwrap().insert(
         "code-wrong-group".to_owned(),
@@ -480,6 +539,7 @@ async fn oidc_pkce_s256_full_flow_replay_nonce_group_enforcement_and_logout() {
             "{}/auth/callback?code=code-wrong-group&state={}",
             srv.base_url, p3["state"]
         ))
+        .header("cookie", &bind3)
         .send()
         .await
         .unwrap();

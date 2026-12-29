@@ -90,6 +90,21 @@ async fn run_server() -> anyhow::Result<()> {
     ));
     state.seed_default_screens_if_empty(Utc::now())?;
     state.refresh_active_alert_metrics(Utc::now());
+    state.sweep_stale_pngs(0);
+
+    // Periodic hourly GC for stale render cache rows and unreferenced PNG files on disk.
+    {
+        let gc_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let st = Arc::clone(&gc_state);
+                let _ = tokio::task::spawn_blocking(move || st.sweep_stale_pngs(300)).await;
+            }
+        });
+    }
 
     if let Some(wcfg) = weather_cfg {
         tracing::info!(
@@ -109,8 +124,12 @@ async fn run_server() -> anyhow::Result<()> {
         "vellum-server listening"
     );
 
-    let app_srv = axum::serve(app_listener, app_router(Arc::clone(&state)))
-        .with_graceful_shutdown(shutdown_signal());
+    let app_srv = axum::serve(
+        app_listener,
+        app_router(Arc::clone(&state))
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal());
     let metrics_srv = axum::serve(metrics_listener, metrics_router(metrics))
         .with_graceful_shutdown(shutdown_signal());
 

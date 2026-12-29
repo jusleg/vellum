@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
@@ -34,6 +35,8 @@ pub const DEFAULT_DEVICE_LOG_RING_SIZE: usize = 100;
 const MAX_OAUTH_CLIENTS: i64 = 64;
 const MAX_PENDING_AUTH_ROWS: i64 = 256;
 const MAX_PENDING_CONSENT_ROWS: i64 = 256;
+const MAX_TELEMETRY_ROWS_PER_DEVICE: i64 = 2_000;
+const MAX_REVISIONS_PER_SCREEN: i64 = 50;
 
 /// Thread-safe SQLite store wrapping a synchronized `rusqlite::Connection` with WAL mode,
 /// `foreign_keys = ON`, `busy_timeout = 5000`, and automatic versioned migrations.
@@ -254,10 +257,26 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<RegisteredDevice, StoreError> {
         validate_dimensions(input.width, input.height)?;
-        let mac = normalize_mac(&input.mac);
-        if mac.is_empty() {
+        let name = input.name.trim().to_owned();
+        if name.is_empty() {
             return Err(StoreError::InvalidInput(
-                "device MAC address cannot be empty".to_owned(),
+                "device name cannot be empty".to_owned(),
+            ));
+        }
+        if name.chars().count() > 128 {
+            return Err(StoreError::InvalidInput(
+                "device name must be at most 128 characters".to_owned(),
+            ));
+        }
+        let mac = normalize_mac(&input.mac);
+        if mac.is_empty()
+            || mac.len() > 64
+            || !mac
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'-'))
+        {
+            return Err(StoreError::InvalidInput(
+                "device MAC address must be 1..=64 hex/colon/hyphen characters".to_owned(),
             ));
         }
         let quiet = TimeWindow {
@@ -279,7 +298,6 @@ impl Store {
         let playlist_id = Uuid::new_v4().to_string();
         let api_key = generate_secret_token("vlm_dev_");
         let api_key_hash = sha256_hex(api_key.as_bytes());
-        let friendly_id = generate_friendly_id();
         let now_str = fmt_ts(now);
 
         let mut conn = self.lock()?;
@@ -296,6 +314,19 @@ impl Store {
             )));
         }
 
+        let mut friendly_id = generate_friendly_id();
+        for _ in 0..8 {
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE friendly_id = ?1)",
+                params![friendly_id],
+                |row| row.get(0),
+            )?;
+            if !taken {
+                break;
+            }
+            friendly_id = generate_friendly_id();
+        }
+
         tx.execute(
             "INSERT INTO devices (
                 id, mac, name, friendly_id, api_key_hash,
@@ -306,7 +337,7 @@ impl Store {
             params![
                 device_id,
                 mac,
-                input.name,
+                name,
                 friendly_id,
                 api_key_hash,
                 i64::from(input.width),
@@ -332,7 +363,7 @@ impl Store {
         let device = Device {
             id: device_id,
             mac,
-            name: input.name,
+            name,
             friendly_id,
             width: input.width,
             height: input.height,
@@ -557,6 +588,19 @@ impl Store {
                 input.screen_id,
                 now_str,
             ],
+        )?;
+
+        // Bound per-device telemetry growth to prevent unbounded SQLite bloat.
+        tx.execute(
+            "DELETE FROM device_telemetry
+             WHERE device_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM device_telemetry
+                   WHERE device_id = ?1
+                   ORDER BY recorded_at DESC, id DESC
+                   LIMIT ?2
+               )",
+            params![input.device_id, MAX_TELEMETRY_ROWS_PER_DEVICE],
         )?;
 
         tx.execute(
@@ -929,7 +973,10 @@ impl Store {
 
         let (screen_id, next_rev, rendered_hash, rendered_at) = match existing {
             Some(meta) => {
-                let next_rev = meta.current_revision + 1;
+                let next_rev = meta
+                    .current_revision
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::InvalidInput("revision counter overflow".into()))?;
                 tx.execute(
                     "UPDATE screens
                      SET title = ?1, kind = ?2, preset_name = ?3,
@@ -1005,6 +1052,7 @@ impl Store {
                 i64::from(input.bit_depth.as_u8()),
             ],
         )?;
+        prune_screen_revisions_tx(&tx, &screen_id)?;
 
         tx.commit()?;
 
@@ -1046,7 +1094,10 @@ impl Store {
         let mut screen = query_screen_by_slug(&tx, slug)?
             .ok_or_else(|| StoreError::NotFound(format!("screen '{slug}' not found")))?;
 
-        let next_rev = screen.current_revision + 1;
+        let next_rev = screen
+            .current_revision
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidInput("revision counter overflow".into()))?;
         let content_hash = compute_content_hash(
             screen.kind,
             screen.preset_name.as_deref(),
@@ -1083,6 +1134,7 @@ impl Store {
                 i64::from(screen.bit_depth.as_u8()),
             ],
         )?;
+        prune_screen_revisions_tx(&tx, &screen.id)?;
 
         tx.commit()?;
 
@@ -1178,7 +1230,10 @@ impl Store {
         let restored_dither = target.dither.unwrap_or(screen.dither);
         let restored_bit_depth = target.bit_depth.unwrap_or(screen.bit_depth);
 
-        let next_rev = screen.current_revision + 1;
+        let next_rev = screen
+            .current_revision
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidInput("revision counter overflow".into()))?;
         let content_hash = compute_content_hash(
             restored_kind,
             restored_preset.as_deref(),
@@ -1230,6 +1285,7 @@ impl Store {
                 i64::from(restored_bit_depth.as_u8()),
             ],
         )?;
+        prune_screen_revisions_tx(&tx, &screen.id)?;
 
         tx.commit()?;
 
@@ -1462,6 +1518,90 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Removes `screen_renders` rows whose `content_hash` no longer matches any live screen's
+    /// current `content_hash`, and returns the set of all still-referenced `png_hash` digests
+    /// (across `screens.rendered_hash` and live `screen_renders`) for disk cache sweeping.
+    pub fn prune_stale_renders_and_collect_live_hashes(
+        &self,
+    ) -> Result<HashSet<String>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM screen_renders
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM screens s
+                 WHERE s.id = screen_renders.screen_id
+                   AND s.content_hash = screen_renders.content_hash
+             )",
+            [],
+        )?;
+
+        let mut live = HashSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT rendered_hash FROM screens WHERE rendered_hash IS NOT NULL
+                 UNION
+                 SELECT png_hash FROM screen_renders",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                live.insert(r?);
+            }
+        }
+        tx.commit()?;
+        Ok(live)
+    }
+
+    /// Atomically updates a preset screen's `data_json` in place only if `slug` still points to
+    /// `ScreenKind::Preset` with `preset_name == Some(expected_preset)`, preventing a TOCTOU race
+    /// if an operator repurposes a built-in slug concurrently with a background poller.
+    pub fn apply_webhook_push_if_preset(
+        &self,
+        slug: &str,
+        expected_preset: &str,
+        data_json: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<WebhookPushResult>, StoreError> {
+        let payload: serde_json::Value = serde_json::from_str(data_json)?;
+        let now_str = fmt_ts(now);
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut screen) = query_screen_by_slug(&tx, slug)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if screen.kind != ScreenKind::Preset
+            || screen.preset_name.as_deref() != Some(expected_preset)
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let content_hash = compute_content_hash(
+            screen.kind,
+            screen.preset_name.as_deref(),
+            &screen.definition_json,
+            data_json,
+            screen.dither,
+            screen.bit_depth,
+        );
+        tx.execute(
+            "UPDATE screens SET data_json = ?1, content_hash = ?2, updated_at = ?3 WHERE id = ?4",
+            params![data_json, content_hash, now_str, screen.id],
+        )?;
+        let auto_alert_action = apply_webhook_auto_alert_tx(&tx, &screen, &payload, &now_str)?;
+        tx.commit()?;
+
+        screen.data_json = data_json.to_owned();
+        screen.content_hash = content_hash;
+        screen.updated_at = now;
+        Ok(Some(WebhookPushResult {
+            screen,
+            auto_alert_action,
+        }))
+    }
+
     // -------------------------------------------------------------------------
     // Webhooks (INV-WH-01, INV-REV-01)
     // -------------------------------------------------------------------------
@@ -1502,45 +1642,7 @@ impl Store {
             params![data_json, content_hash, now_str, screen.id],
         )?;
 
-        let mut auto_alert_action = WebhookAlertAction::None;
-        if screen.auto_alert
-            && let Some(down_count) = payload
-                .get("down_count")
-                .and_then(serde_json::Value::as_u64)
-        {
-            let key = format!("webhook:{slug}");
-            if down_count > 0 {
-                let pin_id = Uuid::new_v4().to_string();
-                let title = format!("{} Alert", screen.title);
-                let message = format!("{down_count} service(s) down on {slug}");
-                tx.execute(
-                    "INSERT INTO alert_pins (
-                        id, device_id, key, title, message, severity, screen_id,
-                        expires_at, created_at, cleared_at
-                     ) VALUES (?1, NULL, ?2, ?3, ?4, 'critical', ?5, NULL, ?6, NULL)
-                     ON CONFLICT(key) DO UPDATE SET
-                        device_id = NULL,
-                        title = excluded.title,
-                        message = excluded.message,
-                        severity = excluded.severity,
-                        screen_id = excluded.screen_id,
-                        expires_at = NULL,
-                        created_at = excluded.created_at,
-                        cleared_at = NULL",
-                    params![pin_id, key, title, message, screen.id, now_str],
-                )?;
-                auto_alert_action = WebhookAlertAction::Upserted(key);
-            } else {
-                let cleared = tx.execute(
-                    "UPDATE alert_pins SET cleared_at = ?1
-                     WHERE key = ?2 AND cleared_at IS NULL",
-                    params![now_str, key],
-                )?;
-                if cleared > 0 {
-                    auto_alert_action = WebhookAlertAction::Cleared(key);
-                }
-            }
-        }
+        let auto_alert_action = apply_webhook_auto_alert_tx(&tx, &screen, &payload, &now_str)?;
 
         tx.commit()?;
 
@@ -1974,19 +2076,16 @@ impl Store {
 
         let conn = self.lock()?;
         // Opportunistically prune expired rows and bound pending table growth.
-        let _ = conn.execute(
+        conn.execute(
             "DELETE FROM oidc_pending_auth WHERE expires_at <= ?1",
             params![now_str],
-        );
-        let _ = conn.execute(
-            "DELETE FROM oidc_pending_auth
-             WHERE state_hash IN (
-                 SELECT state_hash FROM oidc_pending_auth
-                 ORDER BY created_at DESC
-                 LIMIT -1 OFFSET ?1
-             )",
-            params![MAX_PENDING_AUTH_ROWS - 1],
-        );
+        )?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM oidc_pending_auth", [], |row| {
+            row.get(0)
+        })?;
+        if count >= MAX_PENDING_AUTH_ROWS {
+            return Err(StoreError::Conflict("login capacity reached".into()));
+        }
         conn.execute(
             "INSERT INTO oidc_pending_auth (
                 state_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at
@@ -2230,20 +2329,43 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
         if count >= MAX_OAUTH_CLIENTS {
-            // Evict oldest clients with zero issued tokens to keep DCR bounded.
+            // Retire oldest clients that have NO currently active (unrevoked, unexpired) tokens
+            // so historical revoked/expired tokens never permanently exhaust DCR capacity.
             let to_evict = count - MAX_OAUTH_CLIENTS + 1;
-            tx.execute(
-                "DELETE FROM oauth_clients
-                 WHERE client_id IN (
-                     SELECT c.client_id FROM oauth_clients c
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id
+            let evict_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT c.client_id FROM oauth_clients c
+                     WHERE c.created_at < ?3
+                       AND NOT EXISTS (SELECT 1 FROM oauth_auth_codes WHERE client_id=c.client_id AND expires_at > ?1)
+                       AND NOT EXISTS (SELECT 1 FROM oauth_pending_consent WHERE client_id=c.client_id AND expires_at > ?1)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM oauth_tokens t
+                         WHERE t.client_id = c.client_id
+                           AND t.revoked_at IS NULL
+                           AND (
+                               t.expires_at > ?1
+                               OR (t.refresh_expires_at IS NOT NULL AND t.refresh_expires_at > ?1)
+                           )
                      )
                      ORDER BY c.created_at ASC
-                     LIMIT ?1
-                 )",
-                params![to_evict],
-            )?;
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(
+                    params![now_str, to_evict, fmt_ts(now - Duration::minutes(15))],
+                    |r| r.get(0),
+                )?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for old_cid in &evict_ids {
+                tx.execute(
+                    "DELETE FROM oauth_tokens WHERE client_id = ?1",
+                    params![old_cid],
+                )?;
+                tx.execute(
+                    "DELETE FROM oauth_clients WHERE client_id = ?1",
+                    params![old_cid],
+                )?;
+            }
             let remaining: i64 =
                 tx.query_row("SELECT COUNT(*) FROM oauth_clients", [], |r| r.get(0))?;
             if remaining >= MAX_OAUTH_CLIENTS {
@@ -2819,17 +2941,103 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Revokes an OAuth 2.1 token and every active token sharing its rotation `family_id`
+    /// so clicking Revoke on any row in a rotated chain terminates the whole client grant.
     pub fn revoke_oauth_token(
         &self,
         token_id: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        let conn = self.lock()?;
-        let changed = conn.execute(
-            "UPDATE oauth_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-            params![fmt_ts(now), token_id],
-        )?;
+        let now_str = fmt_ts(now);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let family_id: Option<Option<String>> = tx
+            .query_row(
+                "SELECT family_id FROM oauth_tokens WHERE id = ?1",
+                params![token_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let changed = match family_id {
+            Some(Some(fid)) => tx.execute(
+                "UPDATE oauth_tokens SET revoked_at = ?1
+                 WHERE (id = ?2 OR family_id = ?3) AND revoked_at IS NULL",
+                params![now_str, token_id, fid],
+            )?,
+            Some(None) => tx.execute(
+                "UPDATE oauth_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+                params![now_str, token_id],
+            )?,
+            None => 0,
+        };
+        tx.commit()?;
         Ok(changed > 0)
+    }
+}
+
+fn prune_screen_revisions_tx(tx: &Connection, screen_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM screen_revisions
+         WHERE screen_id = ?1
+           AND revision NOT IN (
+               SELECT revision FROM screen_revisions
+               WHERE screen_id = ?1
+               ORDER BY revision DESC
+               LIMIT ?2
+           )",
+        params![screen_id, MAX_REVISIONS_PER_SCREEN],
+    )?;
+    Ok(())
+}
+
+fn apply_webhook_auto_alert_tx(
+    tx: &Connection,
+    screen: &Screen,
+    payload: &serde_json::Value,
+    now_str: &str,
+) -> rusqlite::Result<WebhookAlertAction> {
+    if !screen.auto_alert {
+        return Ok(WebhookAlertAction::None);
+    }
+    let Some(down_count) = payload
+        .get("down_count")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return Ok(WebhookAlertAction::None);
+    };
+    let key = format!("webhook:{}", screen.slug);
+    if down_count > 0 {
+        let pin_id = Uuid::new_v4().to_string();
+        let title = format!("{} Alert", screen.title);
+        let message = format!("{down_count} service(s) down on {}", screen.slug);
+        tx.execute(
+            "INSERT INTO alert_pins (
+                id, device_id, key, title, message, severity, screen_id,
+                expires_at, created_at, cleared_at
+             ) VALUES (?1, NULL, ?2, ?3, ?4, 'critical', ?5, NULL, ?6, NULL)
+             ON CONFLICT(key) DO UPDATE SET
+                device_id = NULL,
+                title = excluded.title,
+                message = excluded.message,
+                severity = excluded.severity,
+                screen_id = excluded.screen_id,
+                expires_at = NULL,
+                created_at = excluded.created_at,
+                cleared_at = NULL",
+            params![pin_id, key, title, message, screen.id, now_str],
+        )?;
+        Ok(WebhookAlertAction::Upserted(key))
+    } else {
+        let cleared = tx.execute(
+            "UPDATE alert_pins SET cleared_at = ?1
+             WHERE key = ?2 AND cleared_at IS NULL",
+            params![now_str, key],
+        )?;
+        if cleared > 0 {
+            Ok(WebhookAlertAction::Cleared(key))
+        } else {
+            Ok(WebhookAlertAction::None)
+        }
     }
 }
 

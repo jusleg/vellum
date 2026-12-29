@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use vellum_core::dsl::ScreenDoc;
 use vellum_core::types::{
     AlertPin, AlertSeverity, BitDepth, DitherMode, RenderTarget, RevisionAuthor, Screen, ScreenKind,
@@ -15,6 +18,46 @@ use crate::config::ServerConfig;
 use crate::metrics::{Metrics, RenderLabels};
 use crate::oidc::OidcRuntime;
 
+const MAX_CONCURRENT_RENDERS: usize = 1;
+const MAX_RATE_LIMIT_BUCKETS: usize = 1_024;
+
+/// Bounded fixed-window in-memory rate limiter for unauthenticated auth/setup/DCR endpoints.
+#[derive(Debug, Default)]
+pub struct RateLimiter {
+    buckets: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl RateLimiter {
+    pub fn check(&self, key: &str, max_requests: u32, window: StdDuration) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return true;
+        };
+        if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+            map.retain(|_, (started, _)| now.duration_since(*started) < window);
+            if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+                // Evict oldest quarter to stay strictly bounded in memory.
+                let mut entries: Vec<(String, Instant)> =
+                    map.iter().map(|(k, (t, _))| (k.clone(), *t)).collect();
+                entries.sort_by_key(|(_, t)| *t);
+                for (k, _) in entries.into_iter().take(MAX_RATE_LIMIT_BUCKETS / 4) {
+                    map.remove(&k);
+                }
+            }
+        }
+        let entry = map.entry(key.to_owned()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= max_requests {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
@@ -23,6 +66,10 @@ pub struct AppState {
     pub cache: PngCache,
     pub metrics: Arc<Metrics>,
     pub oidc: OidcRuntime,
+    /// Bounded concurrency limiter for CPU-intensive rendering work.
+    pub render_semaphore: Arc<Semaphore>,
+    /// In-memory per-endpoint rate limiter for unauthenticated auth/DCR/setup routes.
+    pub rate_limiter: Arc<RateLimiter>,
     /// Per-process CSRF secret used only when `VELLUM_AUTH_MODE=none`.
     pub dev_csrf_token: String,
 }
@@ -42,8 +89,74 @@ impl AppState {
             cache,
             metrics,
             oidc: OidcRuntime::new(),
+            render_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RENDERS)),
+            rate_limiter: Arc::new(RateLimiter::default()),
             dev_csrf_token: generate_secret_token("vlm_csrf_"),
         }
+    }
+
+    /// Give Tokio a replacement worker while synchronous SQLite may wait for its lock
+    /// or disk. Single-threaded test runtimes cannot use block_in_place.
+    pub fn with_store<T>(&self, op: impl FnOnce(&Store) -> T) -> T {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(|| op(&self.store))
+        } else {
+            op(&self.store)
+        }
+    }
+
+    /// Prunes stale `screen_renders` rows and unlinks unreferenced cached PNGs older than
+    /// `min_age_secs` from disk. Errors are logged and never fatal.
+    pub fn sweep_stale_pngs(&self, min_age_secs: u64) {
+        match self.store.prune_stale_renders_and_collect_live_hashes() {
+            Ok(live) => match self.cache.sweep_unreferenced(&live, min_age_secs) {
+                Ok(removed) if removed > 0 => {
+                    tracing::debug!(removed, "swept unreferenced PNG files from disk cache");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "PNG cache sweep failed");
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "failed pruning stale screen_renders rows");
+            }
+        }
+    }
+
+    /// Async wrapper running `ensure_screen_png` on Tokio's blocking pool bounded by
+    /// `render_semaphore` so CPU-heavy rasterization cannot starve async HTTP workers.
+    pub async fn ensure_screen_png_async(
+        self: &Arc<Self>,
+        screen: Screen,
+        target: RenderTarget,
+        now: DateTime<Utc>,
+        update_default_hash: bool,
+    ) -> anyhow::Result<(String, u64)> {
+        self.render_job(move |state| {
+            state.ensure_screen_png(&screen, target, now, update_default_hash)
+        })
+        .await
+    }
+
+    pub async fn render_job<T: Send + 'static>(
+        self: &Arc<Self>,
+        job: impl FnOnce(&Self) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = self
+            .render_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("render semaphore closed"))?;
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job(&state)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("render worker failed: {e}"))?
     }
 
     /// Seeds the 3 built-in starter preset screens on a brand-new database.
@@ -89,7 +202,7 @@ impl AppState {
 
     /// Refreshes the Prometheus `vellum_active_alerts` gauges from SQLite.
     pub fn refresh_active_alert_metrics(&self, now: DateTime<Utc>) {
-        if let Ok(alerts) = self.store.list_active_alerts(None, now) {
+        if let Ok(alerts) = self.with_store(|store| store.list_active_alerts(None, now)) {
             let mut warn = 0i64;
             let mut critical = 0i64;
             for alert in alerts {

@@ -80,7 +80,11 @@ async fn spawn_test_server(allow_device_setup: bool) -> TestHarness {
 
     let app = app_router(Arc::clone(&state));
     let app_handle = tokio::spawn(async move {
-        let _ = axum::serve(app_listener, app).await;
+        let _ = axum::serve(
+            app_listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
     });
 
     let metrics_app = metrics_router(metrics);
@@ -576,4 +580,75 @@ async fn scoped_webhook_auth_size_limit_render_and_inv_wh_01() {
         .await
         .unwrap();
     assert!(metrics_text.contains("vellum_webhook_requests_total"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authentication_precedes_json_and_setup_limits_use_the_transport_peer() {
+    let h = spawn_test_server(true).await;
+    for path in ["/api/log", "/mcp", "/api/webhooks/weather"] {
+        let response = h
+            .client
+            .post(format!("{}{path}", h.app_url))
+            .header("Content-Type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    for n in 0..=10 {
+        let response = h
+            .client
+            .get(format!("{}/api/setup", h.app_url))
+            .header("X-Forwarded-For", format!("192.0.2.{n}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if n == 10 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        );
+    }
+    assert!(
+        h.client
+            .get(format!("{}/up", h.app_url))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+}
+
+#[tokio::test]
+async fn cache_sweep_preserves_live_previews_and_unrelated_files() {
+    let h = spawn_test_server(false).await;
+    let response = h
+        .client
+        .get(format!("{}/", h.app_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let dir = h.state.cache.dir();
+    let live = std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let orphan = dir.join(format!("{}.png", "a".repeat(64)));
+    let other = dir.join("notes.txt");
+    std::fs::write(&orphan, []).unwrap();
+    std::fs::write(&other, []).unwrap();
+    h.state.sweep_stale_pngs(300);
+    assert!(orphan.exists());
+    h.state.sweep_stale_pngs(0);
+    assert!(!orphan.exists());
+    assert!(live.exists() && other.exists());
 }

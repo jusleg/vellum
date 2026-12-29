@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -17,7 +18,8 @@ use tower_http::trace::TraceLayer;
 use vellum_core::protocol::{DeviceLogRequest, DisplayResponse, SetupResponse, WebhookResponse};
 use vellum_core::scheduler::ScheduleSelection;
 use vellum_core::types::{
-    DitherMode, RenderTarget, TokenScope, normalize_mac, validate_dimensions, validate_slug,
+    BitDepth, DitherMode, RenderTarget, TokenScope, normalize_mac, validate_dimensions,
+    validate_slug,
 };
 use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_WEBHOOK_BYTES};
 use vellum_store::{DEFAULT_DEVICE_LOG_RING_SIZE, RegisterDeviceInput, StoreError, TelemetryInput};
@@ -26,9 +28,14 @@ use crate::cache::CacheReadError;
 use crate::mcp::mcp_router;
 use crate::metrics::{DeviceLabels, WebhookLabels};
 use crate::oauth::oauth_router;
-use crate::oidc::oidc_router;
+use crate::oidc::{oidc_router, rate_limit_key};
 use crate::state::AppState;
 use crate::ui::ui_router;
+
+const MAX_DEVICE_LOG_BYTES: usize = 256 * 1024;
+const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+const SETUP_RATE_LIMIT_MAX: u32 = 10;
+const SETUP_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 /// Main public/LAN HTTP router (does NOT serve `/metrics`, which runs on its own listener).
 pub fn app_router(state: Arc<AppState>) -> Router {
@@ -36,23 +43,46 @@ pub fn app_router(state: Arc<AppState>) -> Router {
         .route("/api/webhooks/{slug}", post(handle_webhook))
         .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BYTES));
 
+    let log_route = Router::new()
+        .route("/api/log", post(handle_log))
+        .layer(DefaultBodyLimit::max(MAX_DEVICE_LOG_BYTES));
+
     Router::new()
         .route("/up", get(handle_health))
         .route("/api/setup", get(handle_setup))
         .route("/api/display", get(handle_display))
-        .route("/api/log", post(handle_log))
         .route("/screens/{filename}", get(handle_screen_png))
+        .merge(log_route)
         .merge(webhook_route)
         .merge(mcp_router())
         .merge(oauth_router())
         .merge(oidc_router())
         .merge(ui_router())
-        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_headers_middleware,
+        ))
+        .layer(middleware::from_fn(request_timeout_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
+async fn request_timeout_middleware(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "error": "request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn security_headers_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
@@ -66,9 +96,14 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         .or_insert_with(|| HeaderValue::from_static("same-origin"));
     headers.entry(CONTENT_SECURITY_POLICY).or_insert_with(|| {
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         )
     });
+    if state.config.cookie_secure() {
+        headers
+            .entry(STRICT_TRANSPORT_SECURITY)
+            .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
     resp
 }
 
@@ -79,11 +114,26 @@ async fn handle_health() -> impl IntoResponse {
     )
 }
 
-async fn handle_setup(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn handle_setup(
+    State(state): State<Arc<AppState>>,
+    peer: crate::oidc::Peer,
+    headers: HeaderMap,
+) -> Response {
     if !state.config.allow_device_setup {
         return json_error(
             StatusCode::FORBIDDEN,
             "device auto-provisioning is disabled (VELLUM_ALLOW_DEVICE_SETUP=false)",
+        );
+    }
+
+    let rl_key = rate_limit_key("device_setup", peer);
+    if !state
+        .rate_limiter
+        .check(&rl_key, SETUP_RATE_LIMIT_MAX, SETUP_RATE_LIMIT_WINDOW)
+    {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many device setup requests; try again shortly",
         );
     }
 
@@ -95,26 +145,31 @@ async fn handle_setup(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         return json_error(StatusCode::BAD_REQUEST, "empty ID (MAC) header");
     }
 
-    let now = Utc::now();
-    let input = RegisterDeviceInput::new(mac.clone(), format!("TRMNL {mac}"));
-    let registered = match state.store.register_device(input, now) {
-        Ok(reg) => reg,
-        Err(StoreError::Conflict(msg)) => return json_error(StatusCode::CONFLICT, &msg),
-        Err(err) => return store_error_response(err),
-    };
-
+    // Prepare the welcome fallback PNG BEFORE committing device registration so a render
+    // or cache failure never leaves an already-registered MAC whose one-time API key was lost.
     let target = RenderTarget {
-        width: registered.device.width,
-        height: registered.device.height,
-        bit_depth: registered.device.bit_depth,
+        width: DEFAULT_WIDTH,
+        height: DEFAULT_HEIGHT,
+        bit_depth: BitDepth::One,
         dither: DitherMode::Threshold,
     };
-    let filename = match state.ensure_fallback_png(target) {
+    let filename = match state
+        .render_job(move |s| s.ensure_fallback_png(target))
+        .await
+    {
         Ok(f) => f,
         Err(err) => {
             tracing::error!(error = %err, "failed to render setup image");
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to render image");
         }
+    };
+
+    let now = Utc::now();
+    let input = RegisterDeviceInput::new(mac.clone(), format!("TRMNL {mac}"));
+    let registered = match state.with_store(|store| store.register_device(input, now)) {
+        Ok(reg) => reg,
+        Err(StoreError::Conflict(msg)) => return json_error(StatusCode::CONFLICT, &msg),
+        Err(err) => return store_error_response(err),
     };
 
     let resp = SetupResponse {
@@ -133,7 +188,9 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     };
     let optional_mac = header_str(&headers, "ID");
 
-    let device = match state.store.authenticate_device(access_token, optional_mac) {
+    let device = match state
+        .with_store(|store| store.authenticate_device(access_token, optional_mac))
+    {
         Ok(d) => d,
         Err(StoreError::Unauthorized(msg)) => return json_error(StatusCode::UNAUTHORIZED, &msg),
         Err(err) => return store_error_response(err),
@@ -154,17 +211,19 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     };
 
     // Step 1 (SPEC §6): record telemetry and maintain critical-battery pin BEFORE scheduling.
-    if let Err(err) = state.store.record_telemetry_and_maintain_battery_pin(
-        TelemetryInput {
-            device_id: device.id.clone(),
-            battery_voltage,
-            rssi,
-            fw_version,
-            screen_id: None,
-        },
-        state.config.critical_battery_volts,
-        now,
-    ) {
+    if let Err(err) = state.with_store(|store| {
+        store.record_telemetry_and_maintain_battery_pin(
+            TelemetryInput {
+                device_id: device.id.clone(),
+                battery_voltage,
+                rssi,
+                fw_version,
+                screen_id: None,
+            },
+            state.config.critical_battery_volts,
+            now,
+        )
+    }) {
         tracing::error!(error = %err, device_id = %device.id, "telemetry recording failed");
         return store_error_response(err);
     }
@@ -200,10 +259,9 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .inc();
 
     // Step 2 (SPEC §6): atomic BEGIN IMMEDIATE Smart Scheduler evaluation.
-    let wake = match state
-        .store
-        .evaluate_and_advance_wake(&device.id, now, &state.config.timezone)
-    {
+    let wake = match state.with_store(|store| {
+        store.evaluate_and_advance_wake(&device.id, now, &state.config.timezone)
+    }) {
         Ok(w) => w,
         Err(err) => return store_error_response(err),
     };
@@ -226,11 +284,18 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     bit_depth: device.bit_depth,
                     dither: screen.dither,
                 };
-                match state.ensure_screen_png(screen, target, now, false) {
+                match state
+                    .ensure_screen_png_async(screen.clone(), target, now, false)
+                    .await
+                {
                     Ok((f, _)) => f,
                     Err(err) => {
                         tracing::error!(error = %err, "alert screen render failed; falling back to built-in alert");
-                        match state.ensure_alert_png(alert, default_target) {
+                        let alert = alert.clone();
+                        match state
+                            .render_job(move |s| s.ensure_alert_png(&alert, default_target))
+                            .await
+                        {
                             Ok(f) => f,
                             Err(e) => {
                                 tracing::error!(error = %e, "built-in alert render failed");
@@ -243,7 +308,11 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     }
                 }
             } else {
-                match state.ensure_alert_png(alert, default_target) {
+                let alert = alert.clone();
+                match state
+                    .render_job(move |s| s.ensure_alert_png(&alert, default_target))
+                    .await
+                {
                     Ok(f) => f,
                     Err(err) => {
                         tracing::error!(error = %err, "built-in alert render failed");
@@ -265,7 +334,10 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 bit_depth: device.bit_depth,
                 dither: screen.dither,
             };
-            match state.ensure_screen_png(screen, target, now, false) {
+            match state
+                .ensure_screen_png_async(screen.clone(), target, now, false)
+                .await
+            {
                 Ok((f, _)) => f,
                 Err(err) => {
                     tracing::error!(error = %err, slug = %screen.slug, "screen render failed");
@@ -273,7 +345,10 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 }
             }
         }
-        ScheduleSelection::EmptyFallback => match state.ensure_fallback_png(default_target) {
+        ScheduleSelection::EmptyFallback => match state
+            .render_job(move |s| s.ensure_fallback_png(default_target))
+            .await
+        {
             Ok(f) => f,
             Err(err) => {
                 tracing::error!(error = %err, "fallback render failed");
@@ -294,17 +369,29 @@ async fn handle_display(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 async fn handle_log(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(payload): Json<DeviceLogRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     let Some(access_token) = header_str(&headers, "Access-Token") else {
         return json_error(StatusCode::UNAUTHORIZED, "missing Access-Token header");
     };
     let optional_mac = header_str(&headers, "ID");
 
-    let device = match state.store.authenticate_device(access_token, optional_mac) {
+    let device = match state
+        .with_store(|store| store.authenticate_device(access_token, optional_mac))
+    {
         Ok(d) => d,
         Err(StoreError::Unauthorized(msg)) => return json_error(StatusCode::UNAUTHORIZED, &msg),
         Err(err) => return store_error_response(err),
+    };
+
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(bytes) => bytes,
+        Err(err) => return err.into_response(),
+    };
+    // Parse JSON only AFTER device authentication succeeds.
+    let payload: DeviceLogRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid device log JSON"),
     };
 
     let raw_json = match serde_json::to_string(&payload) {
@@ -312,12 +399,14 @@ async fn handle_log(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
 
-    if let Err(err) = state.store.append_device_log(
-        &device.id,
-        &raw_json,
-        Utc::now(),
-        DEFAULT_DEVICE_LOG_RING_SIZE,
-    ) {
+    if let Err(err) = state.with_store(|store| {
+        store.append_device_log(
+            &device.id,
+            &raw_json,
+            Utc::now(),
+            DEFAULT_DEVICE_LOG_RING_SIZE,
+        )
+    }) {
         return store_error_response(err);
     }
 
@@ -359,7 +448,7 @@ async fn handle_webhook(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Response {
     // Bucket unauthenticated / invalid-slug metrics under fixed low-cardinality labels
     // so arbitrary probing cannot cause Prometheus time-series memory exhaustion.
@@ -374,9 +463,8 @@ async fn handle_webhook(
     };
 
     let now = Utc::now();
-    if let Err(err) = state
-        .store
-        .verify_token(token, TokenScope::Webhook, Some(&slug), now)
+    if let Err(err) =
+        state.with_store(|store| store.verify_token(token, TokenScope::Webhook, Some(&slug), now))
     {
         let status = match err {
             StoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
@@ -386,6 +474,10 @@ async fn handle_webhook(
         return json_error(status, "unauthorized webhook token");
     }
 
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(bytes) => bytes,
+        Err(err) => return err.into_response(),
+    };
     if body.len() > MAX_WEBHOOK_BYTES {
         record_webhook_metric(&state, &slug, "413");
         return json_error(
@@ -409,7 +501,7 @@ async fn handle_webhook(
         return json_error(StatusCode::BAD_REQUEST, "webhook body must be valid JSON");
     }
 
-    let push_res = match state.store.apply_webhook_push(&slug, data_json, now) {
+    let push_res = match state.with_store(|store| store.apply_webhook_push(&slug, data_json, now)) {
         Ok(r) => r,
         Err(StoreError::NotFound(_)) => {
             record_webhook_metric(&state, &slug, "404");
@@ -428,15 +520,17 @@ async fn handle_webhook(
         dither: push_res.screen.dither,
     };
 
-    let (filename, render_ms) =
-        match state.ensure_screen_png(&push_res.screen, preview_target, now, true) {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::error!(error = %err, slug = %slug, "webhook render failed");
-                record_webhook_metric(&state, &slug, "500");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "render failed");
-            }
-        };
+    let (filename, render_ms) = match state
+        .ensure_screen_png_async(push_res.screen, preview_target, now, true)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::error!(error = %err, slug = %slug, "webhook render failed");
+            record_webhook_metric(&state, &slug, "500");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "render failed");
+        }
+    };
 
     state.refresh_active_alert_metrics(now);
     record_webhook_metric(&state, &slug, "200");

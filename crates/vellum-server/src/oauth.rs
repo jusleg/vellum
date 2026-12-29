@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use askama::Template;
 use axum::extract::{Form, Query, State};
@@ -13,14 +14,20 @@ use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use vellum_core::types::McpScope;
+use vellum_store::StoreError;
 
-use crate::oidc::{pkce_s256_challenge, resolve_admin_session, verify_csrf_request};
+use crate::oidc::{
+    pkce_s256_challenge, rate_limit_key, resolve_admin_session, verify_csrf_request,
+};
 use crate::state::AppState;
 
 const CONSENT_TTL_MINS: i64 = 10;
 const AUTH_CODE_TTL_MINS: i64 = 5;
 const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_DAYS: i64 = 30;
+const DCR_RATE_LIMIT_MAX: u32 = 20;
+const TOKEN_RATE_LIMIT_MAX: u32 = 60;
+const OAUTH_RATE_LIMIT_WINDOW: StdDuration = StdDuration::from_secs(60);
 
 pub fn oauth_router() -> Router<Arc<AppState>> {
     Router::new()
@@ -87,8 +94,21 @@ struct RegisterClientRequest {
 /// RFC 7591 Dynamic Client Registration (public PKCE `S256` MCP clients).
 async fn handle_register_client(
     State(state): State<Arc<AppState>>,
+    peer: crate::oidc::Peer,
     Json(req): Json<RegisterClientRequest>,
 ) -> Response {
+    let rl_key = rate_limit_key("oauth_dcr", peer);
+    if !state
+        .rate_limiter
+        .check(&rl_key, DCR_RATE_LIMIT_MAX, OAUTH_RATE_LIMIT_WINDOW)
+    {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            "too many client registrations; try again shortly",
+        );
+    }
+
     let name = req
         .client_name
         .as_deref()
@@ -96,10 +116,7 @@ async fn handle_register_client(
         .filter(|s| !s.is_empty())
         .unwrap_or("MCP Client");
     let now = Utc::now();
-    match state
-        .store
-        .register_oauth_client(name, &req.redirect_uris, now)
-    {
+    match state.with_store(|store| store.register_oauth_client(name, &req.redirect_uris, now)) {
         Ok(client) => (
             StatusCode::CREATED,
             Json(json!({
@@ -112,14 +129,17 @@ async fn handle_register_client(
             })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "invalid_client_metadata",
-                "error_description": err.to_string(),
-            })),
-        )
-            .into_response(),
+        Err(StoreError::InvalidInput(msg)) => {
+            oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &msg)
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "OAuth client registration failed");
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "client registration failed",
+            )
+        }
     }
 }
 
@@ -188,50 +208,56 @@ async fn handle_authorize_get(
         return Redirect::to(&login_url).into_response();
     };
 
-    // 3. Parse requested scopes. When a client explicitly specifies scopes, bound grantable
-    //    scopes to that exact set; when omitted, allow selecting from all scopes with
-    //    `mcp:read` + `mcp:write` pre-checked. Destructive `mcp:delete` is ALWAYS unchecked
-    //    initially so users must explicitly opt in.
-    let explicit_requested: Vec<McpScope> = q
-        .scope
-        .as_deref()
-        .map(|raw| {
-            let mut out = Vec::new();
-            for s in raw.split_whitespace().filter_map(McpScope::parse) {
-                if !out.contains(&s) {
-                    out.push(s);
+    // 3. Parse requested scopes. Distinguish omitted scope from invalid explicit scope:
+    //    - If omitted/blank: offer all scopes with `mcp:read` + `mcp:write` pre-checked.
+    //    - If explicitly specified: every token MUST be a recognized `McpScope`, otherwise
+    //      reject with `invalid_scope` (RFC 6749 §4.1.2.1).
+    //    Destructive `mcp:delete` is ALWAYS unchecked initially so users explicitly opt in.
+    let client_state = q.state.unwrap_or_default();
+    let raw_scope = q.scope.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (grantable_scopes, prechecked_scopes): (Vec<McpScope>, Vec<McpScope>) =
+        if let Some(raw) = raw_scope {
+            let mut parsed = Vec::new();
+            for token in raw.split_whitespace() {
+                let Some(scope) = McpScope::parse(token) else {
+                    return redirect_with_params(
+                        &redirect_uri,
+                        &[
+                            ("error", "invalid_scope"),
+                            ("error_description", "unsupported MCP scope requested"),
+                            ("state", &client_state),
+                        ],
+                    );
+                };
+                if !parsed.contains(&scope) {
+                    parsed.push(scope);
                 }
             }
-            out
-        })
-        .unwrap_or_default();
-
-    let (grantable_scopes, prechecked_scopes): (Vec<McpScope>, Vec<McpScope>) =
-        if explicit_requested.is_empty() {
+            (parsed.clone(), parsed)
+        } else {
             (
                 McpScope::ALL.to_vec(),
                 vec![McpScope::Read, McpScope::Write],
             )
-        } else {
-            (explicit_requested.clone(), explicit_requested)
         };
 
     let grantable_strings: Vec<String> = grantable_scopes
         .iter()
         .map(|s| s.as_str().to_owned())
         .collect();
-    let client_state = q.state.unwrap_or_default();
     let now = Utc::now();
-    let consent_id = match state.store.insert_oauth_pending_consent(
-        &admin.session_key,
-        &client.client_id,
-        &redirect_uri,
-        &code_challenge,
-        &client_state,
-        &grantable_strings,
-        now + Duration::minutes(CONSENT_TTL_MINS),
-        now,
-    ) {
+    let consent_id = match state.with_store(|store| {
+        store.insert_oauth_pending_consent(
+            &admin.session_key,
+            &client.client_id,
+            &redirect_uri,
+            &code_challenge,
+            &client_state,
+            &grantable_strings,
+            now + Duration::minutes(CONSENT_TTL_MINS),
+            now,
+        )
+    }) {
         Ok(id) => id,
         Err(err) => {
             tracing::error!(error = %err, "failed storing pending OAuth consent transaction");
@@ -304,24 +330,22 @@ async fn handle_authorize_post(
 
     // Atomically consume server-side consent transaction bound to this admin session.
     let now = Utc::now();
-    let consent =
-        match state
-            .store
-            .consume_oauth_pending_consent(consent_id, &admin.session_key, now)
-        {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    "invalid, expired, or already-used authorization request",
-                )
-                    .into_response();
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed consuming pending OAuth consent");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "oauth consent error").into_response();
-            }
-        };
+    let consent = match state.with_store(|store| {
+        store.consume_oauth_pending_consent(consent_id, &admin.session_key, now)
+    }) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return (
+                StatusCode::FORBIDDEN,
+                "invalid, expired, or already-used authorization request",
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed consuming pending OAuth consent");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "oauth consent error").into_response();
+        }
+    };
 
     let decision = fields.get("decision").map(String::as_str).unwrap_or("deny");
     if decision != "approve" {
@@ -357,15 +381,17 @@ async fn handle_authorize_post(
     }
 
     let expires_at = now + Duration::minutes(AUTH_CODE_TTL_MINS);
-    let code = match state.store.insert_oauth_auth_code(
-        &consent.client_id,
-        &admin.subject,
-        &consent.redirect_uri,
-        &consent.code_challenge,
-        &granted_scopes,
-        expires_at,
-        now,
-    ) {
+    let code = match state.with_store(|store| {
+        store.insert_oauth_auth_code(
+            &consent.client_id,
+            &admin.subject,
+            &consent.redirect_uri,
+            &consent.code_challenge,
+            &granted_scopes,
+            expires_at,
+            now,
+        )
+    }) {
         Ok(c) => c,
         Err(err) => {
             tracing::error!(error = %err, "failed storing OAuth authorization code");
@@ -396,8 +422,20 @@ struct TokenRequest {
 
 async fn handle_token(
     State(state): State<Arc<AppState>>,
+    peer: crate::oidc::Peer,
     Form(req): Form<TokenRequest>,
 ) -> Response {
+    let rl_key = rate_limit_key("oauth_token", peer);
+    if !state
+        .rate_limiter
+        .check(&rl_key, TOKEN_RATE_LIMIT_MAX, OAUTH_RATE_LIMIT_WINDOW)
+    {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            "too many token requests; try again shortly",
+        );
+    }
     let now = Utc::now();
     let access_exp = now + Duration::seconds(ACCESS_TOKEN_TTL_SECS);
     let refresh_exp = now + Duration::days(REFRESH_TOKEN_TTL_DAYS);
@@ -426,7 +464,8 @@ async fn handle_token(
             }
 
             // Atomic single-use auth code consumption (`BEGIN IMMEDIATE`).
-            let auth_code = match state.store.consume_oauth_auth_code(code, now) {
+            let auth_code = match state.with_store(|store| store.consume_oauth_auth_code(code, now))
+            {
                 Ok(Some(c)) => c,
                 Ok(None) => {
                     return oauth_error(
@@ -470,22 +509,23 @@ async fn handle_token(
             }
 
             let client_name = state
-                .store
-                .get_oauth_client(client_id)
+                .with_store(|store| store.get_oauth_client(client_id))
                 .ok()
                 .flatten()
                 .map(|c| c.client_name)
                 .unwrap_or_else(|| "MCP Client".to_owned());
 
-            match state.store.create_oauth_token(
-                client_id,
-                &client_name,
-                &auth_code.subject,
-                &auth_code.scopes,
-                access_exp,
-                refresh_exp,
-                now,
-            ) {
+            match state.with_store(|store| {
+                store.create_oauth_token(
+                    client_id,
+                    &client_name,
+                    &auth_code.subject,
+                    &auth_code.scopes,
+                    access_exp,
+                    refresh_exp,
+                    now,
+                )
+            }) {
                 Ok(created) => no_store_json(
                     StatusCode::OK,
                     json!({
@@ -517,13 +557,9 @@ async fn handle_token(
                 );
             };
 
-            match state.store.rotate_oauth_refresh_token(
-                refresh,
-                client_id,
-                access_exp,
-                refresh_exp,
-                now,
-            ) {
+            match state.with_store(|store| {
+                store.rotate_oauth_refresh_token(refresh, client_id, access_exp, refresh_exp, now)
+            }) {
                 Ok(Some(created)) => no_store_json(
                     StatusCode::OK,
                     json!({
@@ -596,8 +632,7 @@ fn validate_authorize_params(
     }
 
     let client = state
-        .store
-        .get_oauth_client(cid)
+        .with_store(|store| store.get_oauth_client(cid))
         .ok()
         .flatten()
         .ok_or("unknown OAuth client_id")?;

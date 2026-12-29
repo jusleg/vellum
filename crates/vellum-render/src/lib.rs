@@ -125,7 +125,7 @@ impl Renderer {
         let resized = if decoded.width() == target.width && decoded.height() == target.height {
             decoded
         } else {
-            decoded.resize_to_fill(target.width, target.height, FilterType::Lanczos3)
+            cover_crop_then_resize(&decoded, target.width, target.height)
         };
 
         let rgba = resized.to_rgba8();
@@ -223,6 +223,35 @@ impl Renderer {
         let bytes = encode_grayscale_png(&levels, target.width, target.height, target.bit_depth)?;
         Ok(finish_png(bytes, target, start))
     }
+}
+
+/// Cover-crops `img` to match `(dst_w, dst_h)` aspect ratio BEFORE scaling so extreme
+/// aspect ratios (e.g. `1x4096`) never allocate gigabyte intermediate buffers as
+/// `DynamicImage::resize_to_fill` does.
+fn cover_crop_then_resize(
+    img: &image::DynamicImage,
+    dst_w: u32,
+    dst_h: u32,
+) -> image::DynamicImage {
+    let src_w = img.width().max(1);
+    let src_h = img.height().max(1);
+    let lhs = u64::from(src_w) * u64::from(dst_h);
+    let rhs = u64::from(dst_w) * u64::from(src_h);
+
+    if lhs == rhs {
+        return img.resize_exact(dst_w, dst_h, FilterType::Lanczos3);
+    }
+
+    let (crop_x, crop_y, crop_w, crop_h) = if lhs > rhs {
+        let cw = ((rhs / u64::from(dst_h)) as u32).clamp(1, src_w);
+        ((src_w - cw) / 2, 0, cw, src_h)
+    } else {
+        let ch = ((lhs / u64::from(dst_w)) as u32).clamp(1, src_h);
+        (0, (src_h - ch) / 2, src_w, ch)
+    };
+
+    img.crop_imm(crop_x, crop_y, crop_w, crop_h)
+        .resize_exact(dst_w, dst_h, FilterType::Lanczos3)
 }
 
 fn finish_png(bytes: Vec<u8>, target: RenderTarget, start: Instant) -> RenderedPng {

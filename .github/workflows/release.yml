@@ -6,14 +6,16 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 jobs:
   docker:
     name: Build & Push Multi-Arch Docker Image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -53,6 +55,9 @@ jobs:
 
   binaries:
     name: Build Linux Release Binaries
+    timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       matrix:
         include:
@@ -84,6 +89,9 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
+    timeout-minutes: 10
+    permissions:
+      contents: write
     needs: [docker, binaries]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest

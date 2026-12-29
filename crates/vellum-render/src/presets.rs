@@ -657,6 +657,7 @@ fn parse_services(data: &Value) -> Vec<StatusItem> {
     {
         return arr
             .iter()
+            .take(32)
             .filter_map(|s| {
                 let label = str_field(s, "label")
                     .or_else(|| str_field(s, "name"))?
@@ -667,6 +668,7 @@ fn parse_services(data: &Value) -> Vec<StatusItem> {
                     .and_then(Value::as_array)
                     .map(|ba| {
                         ba.iter()
+                            .take(48)
                             .map(|v| {
                                 v.as_bool()
                                     .unwrap_or_else(|| v.as_u64().map(|n| n > 0).unwrap_or(true))
@@ -738,6 +740,7 @@ fn parse_hosts(
     {
         return arr
             .iter()
+            .take(16)
             .filter_map(|h| {
                 let title = str_field(h, "title")
                     .or_else(|| str_field(h, "name"))?
@@ -745,6 +748,7 @@ fn parse_hosts(
                 let meta = str_field(h, "meta").map(str::to_owned);
                 let metrics = if let Some(marr) = h.get("metrics").and_then(Value::as_array) {
                     marr.iter()
+                        .take(16)
                         .filter_map(|m| {
                             Some(HostMetric {
                                 label: str_field(m, "label")?.to_owned(),
@@ -1123,17 +1127,18 @@ fn parse_forecast(data: &Value, unit: &str) -> Vec<ForecastDay> {
 }
 
 fn compact_hour_label(raw: &str) -> String {
-    if let Some((_, time_part)) = raw.split_once('T')
-        && time_part.len() >= 2
-    {
-        return format!("{}h", &time_part[..2]);
+    if let Some((_, time_part)) = raw.split_once('T') {
+        let hh: String = time_part.chars().take(2).collect();
+        if hh.len() == 2 && hh.is_ascii() {
+            return format!("{hh}h");
+        }
     }
     raw.to_owned()
 }
 
 fn compact_day_label(raw: &str) -> String {
     // Pass short labels straight through; format YYYY-MM-DD as MM/DD cleanly without external tz I/O.
-    if raw.len() == 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
+    if raw.is_ascii() && raw.len() == 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
         return format!("{}/{}", &raw[5..7], &raw[8..10]);
     }
     raw.to_ascii_uppercase()

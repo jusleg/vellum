@@ -29,6 +29,33 @@ fn default_dither() -> DitherMode {
     DitherMode::Threshold
 }
 
+const MAX_NESTING_DEPTH: usize = 8;
+const MAX_TOTAL_BLOCKS: usize = 256;
+const MAX_CHILDREN_PER_CONTAINER: usize = 32;
+const MAX_LIST_ITEMS: usize = 64;
+const MAX_SPARKLINE_POINTS: usize = 128;
+const MAX_FORECAST_DAYS: usize = 14;
+const MAX_BADGES: usize = 12;
+const MAX_TELEMETRY_CELLS: usize = 16;
+const MAX_BEATS: usize = 64;
+const MAX_TEXT_BYTES: usize = 4_096;
+
+fn check_text_len(s: &str, field: &str) -> Result<(), CoreError> {
+    if s.len() > MAX_TEXT_BYTES {
+        return Err(CoreError::InvalidDsl(format!(
+            "{field} exceeds maximum length of {MAX_TEXT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_finite(v: f32, field: &str) -> Result<(), CoreError> {
+    if !v.is_finite() {
+        return Err(CoreError::InvalidDsl(format!("{field} must be finite")));
+    }
+    Ok(())
+}
+
 impl ScreenDoc {
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.version != 1 {
@@ -40,7 +67,30 @@ impl ScreenDoc {
         if self.title.trim().is_empty() {
             return Err(CoreError::InvalidDsl("title must not be empty".to_owned()));
         }
-        self.body.validate(0)
+        check_text_len(&self.title, "title")?;
+        if let Some(sub) = &self.subtitle {
+            check_text_len(sub, "subtitle")?;
+        }
+        if let Some(footer) = &self.footer {
+            check_text_len(footer, "footer")?;
+        }
+        if let Some(header) = &self.header {
+            check_text_len(&header.headline, "header.headline")?;
+            if let Some(eyebrow) = &header.eyebrow {
+                check_text_len(eyebrow, "header.eyebrow")?;
+            }
+            if header.badges.len() > MAX_BADGES {
+                return Err(CoreError::InvalidDsl(format!(
+                    "header.badges exceeds maximum of {MAX_BADGES}"
+                )));
+            }
+            for badge in &header.badges {
+                check_text_len(&badge.value, "badge.value")?;
+                check_text_len(&badge.label, "badge.label")?;
+            }
+        }
+        let mut total_blocks = 0usize;
+        self.body.validate(0, &mut total_blocks)
     }
 }
 
@@ -156,26 +206,44 @@ pub enum Block {
     },
 }
 
-const MAX_NESTING_DEPTH: usize = 8;
-
 impl Block {
-    fn validate(&self, depth: usize) -> Result<(), CoreError> {
+    fn validate(&self, depth: usize, total_blocks: &mut usize) -> Result<(), CoreError> {
         if depth > MAX_NESTING_DEPTH {
             return Err(CoreError::InvalidDsl(
                 "block nesting depth exceeded maximum of 8".to_owned(),
             ));
         }
+        *total_blocks += 1;
+        if *total_blocks > MAX_TOTAL_BLOCKS {
+            return Err(CoreError::InvalidDsl(format!(
+                "block count exceeded maximum of {MAX_TOTAL_BLOCKS}"
+            )));
+        }
         match self {
             Block::Columns {
-                weights, children, ..
+                weights,
+                gap,
+                children,
+                ..
             }
             | Block::Rows {
-                weights, children, ..
+                weights,
+                gap,
+                children,
+                ..
             } => {
+                if let Some(g) = gap {
+                    check_finite(*g, "layout.gap")?;
+                }
                 if children.is_empty() {
                     return Err(CoreError::InvalidDsl(
                         "layout container must have at least one child".to_owned(),
                     ));
+                }
+                if children.len() > MAX_CHILDREN_PER_CONTAINER {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "layout container exceeds maximum of {MAX_CHILDREN_PER_CONTAINER} children"
+                    )));
                 }
                 if !weights.is_empty() && weights.len() != children.len() {
                     return Err(CoreError::InvalidDsl(format!(
@@ -190,12 +258,17 @@ impl Block {
                     ));
                 }
                 for child in children {
-                    child.validate(depth + 1)?;
+                    child.validate(depth + 1, total_blocks)?;
                 }
             }
             Block::Grid {
-                columns, children, ..
+                columns,
+                gap,
+                children,
             } => {
+                if let Some(g) = gap {
+                    check_finite(*g, "grid.gap")?;
+                }
                 if *columns == 0 || *columns > 12 {
                     return Err(CoreError::InvalidDsl(
                         "grid columns must be in 1..=12".to_owned(),
@@ -206,16 +279,191 @@ impl Block {
                         "grid must have at least one child".to_owned(),
                     ));
                 }
+                if children.len() > MAX_CHILDREN_PER_CONTAINER {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "grid exceeds maximum of {MAX_CHILDREN_PER_CONTAINER} children"
+                    )));
+                }
                 for child in children {
-                    child.validate(depth + 1)?;
+                    child.validate(depth + 1, total_blocks)?;
                 }
             }
-            Block::Sparkline { values, .. } if values.iter().any(|v| !v.is_finite()) => {
-                return Err(CoreError::InvalidDsl(
-                    "sparkline values must be finite".to_owned(),
-                ));
+            Block::StatusList { title, items } => {
+                if let Some(t) = title {
+                    check_text_len(t, "status_list.title")?;
+                }
+                if items.len() > MAX_LIST_ITEMS {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "status_list.items exceeds maximum of {MAX_LIST_ITEMS}"
+                    )));
+                }
+                for item in items {
+                    check_text_len(&item.label, "status_item.label")?;
+                    if item.beats.len() > MAX_BEATS {
+                        return Err(CoreError::InvalidDsl(format!(
+                            "status_item.beats exceeds maximum of {MAX_BEATS}"
+                        )));
+                    }
+                    if let Some(u) = item.uptime_pct {
+                        check_finite(u, "status_item.uptime_pct")?;
+                    }
+                }
             }
-            _ => {}
+            Block::HostCard {
+                title,
+                meta,
+                metrics,
+            } => {
+                check_text_len(title, "host_card.title")?;
+                if let Some(m) = meta {
+                    check_text_len(m, "host_card.meta")?;
+                }
+                if metrics.len() > MAX_LIST_ITEMS {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "host_card.metrics exceeds maximum of {MAX_LIST_ITEMS}"
+                    )));
+                }
+                for m in metrics {
+                    check_text_len(&m.label, "host_metric.label")?;
+                    check_text_len(&m.value, "host_metric.value")?;
+                    check_finite(m.pct, "host_metric.pct")?;
+                }
+            }
+            Block::BarChart { title, unit, items } => {
+                if let Some(t) = title {
+                    check_text_len(t, "bar_chart.title")?;
+                }
+                if let Some(u) = unit {
+                    check_text_len(u, "bar_chart.unit")?;
+                }
+                if items.len() > MAX_LIST_ITEMS {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "bar_chart.items exceeds maximum of {MAX_LIST_ITEMS}"
+                    )));
+                }
+                for item in items {
+                    check_text_len(&item.label, "bar_item.label")?;
+                    check_text_len(&item.display_value, "bar_item.display_value")?;
+                    if let Some(tag) = &item.tag {
+                        check_text_len(tag, "bar_item.tag")?;
+                    }
+                    check_finite(item.value, "bar_item.value")?;
+                }
+            }
+            Block::Sparkline {
+                title,
+                values,
+                secondary_bars,
+                labels,
+                unit,
+            } => {
+                if let Some(t) = title {
+                    check_text_len(t, "sparkline.title")?;
+                }
+                if let Some(u) = unit {
+                    check_text_len(u, "sparkline.unit")?;
+                }
+                if values.len() > MAX_SPARKLINE_POINTS
+                    || secondary_bars.len() > MAX_SPARKLINE_POINTS
+                    || labels.len() > MAX_SPARKLINE_POINTS
+                {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "sparkline series exceeds maximum of {MAX_SPARKLINE_POINTS} points"
+                    )));
+                }
+                if values.iter().any(|v| !v.is_finite())
+                    || secondary_bars.iter().any(|v| !v.is_finite())
+                {
+                    return Err(CoreError::InvalidDsl(
+                        "sparkline values must be finite".to_owned(),
+                    ));
+                }
+                for lbl in labels {
+                    check_text_len(lbl, "sparkline.label")?;
+                }
+            }
+            Block::ForecastStrip { days } => {
+                if days.len() > MAX_FORECAST_DAYS {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "forecast_strip.days exceeds maximum of {MAX_FORECAST_DAYS}"
+                    )));
+                }
+                for d in days {
+                    check_text_len(&d.label, "forecast_day.label")?;
+                    check_text_len(&d.low_label, "forecast_day.low_label")?;
+                    check_text_len(&d.high_label, "forecast_day.high_label")?;
+                    check_finite(d.low, "forecast_day.low")?;
+                    check_finite(d.high, "forecast_day.high")?;
+                }
+            }
+            Block::MetricBanner {
+                title,
+                subtitle,
+                value,
+                unit,
+            } => {
+                check_text_len(title, "metric_banner.title")?;
+                check_text_len(value, "metric_banner.value")?;
+                if let Some(s) = subtitle {
+                    check_text_len(s, "metric_banner.subtitle")?;
+                }
+                if let Some(u) = unit {
+                    check_text_len(u, "metric_banner.unit")?;
+                }
+            }
+            Block::BriefCard {
+                title,
+                subtitle,
+                bullets,
+                paragraphs,
+                ..
+            } => {
+                check_text_len(title, "brief_card.title")?;
+                if let Some(s) = subtitle {
+                    check_text_len(s, "brief_card.subtitle")?;
+                }
+                if bullets.len() > MAX_LIST_ITEMS || paragraphs.len() > MAX_LIST_ITEMS {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "brief_card entries exceed maximum of {MAX_LIST_ITEMS}"
+                    )));
+                }
+                for b in bullets {
+                    check_text_len(b, "brief_card.bullet")?;
+                }
+                for p in paragraphs {
+                    check_text_len(p, "brief_card.paragraph")?;
+                }
+            }
+            Block::WeatherHero {
+                temp,
+                condition,
+                feels_like,
+                high,
+                low,
+                telemetry,
+                ..
+            } => {
+                check_text_len(temp, "weather_hero.temp")?;
+                check_text_len(condition, "weather_hero.condition")?;
+                if let Some(f) = feels_like {
+                    check_text_len(f, "weather_hero.feels_like")?;
+                }
+                if let Some(h) = high {
+                    check_text_len(h, "weather_hero.high")?;
+                }
+                if let Some(l) = low {
+                    check_text_len(l, "weather_hero.low")?;
+                }
+                if telemetry.len() > MAX_TELEMETRY_CELLS {
+                    return Err(CoreError::InvalidDsl(format!(
+                        "weather_hero.telemetry exceeds maximum of {MAX_TELEMETRY_CELLS}"
+                    )));
+                }
+                for cell in telemetry {
+                    check_text_len(&cell.label, "telemetry_cell.label")?;
+                    check_text_len(&cell.value, "telemetry_cell.value")?;
+                }
+            }
         }
         Ok(())
     }

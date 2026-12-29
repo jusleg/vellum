@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, FromRequest, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -88,22 +89,25 @@ impl JsonRpcResponse {
 async fn handle_mcp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
+    request: axum::extract::Request,
 ) -> Response {
     let Some(token) = bearer_token(&headers) else {
         return unauthorized_mcp_response(&state, "missing Bearer MCP token");
     };
 
     let now = Utc::now();
+    // Authenticate BEFORE parsing potentially large (up to 4 MiB) JSON-RPC bodies so
+    // unauthenticated requests cannot trigger JSON deserialization allocations.
     // Accept either a static `TokenScope::Mcp` token (full MCP scopes) or a scoped
     // OAuth 2.1 access token (`oauth_tokens`, granting only user-approved scopes).
     let granted_scopes: Vec<McpScope> = if state
-        .store
-        .verify_token(token, TokenScope::Mcp, None, now)
+        .with_store(|store| store.verify_token(token, TokenScope::Mcp, None, now))
         .is_ok()
     {
         McpScope::ALL.to_vec()
-    } else if let Ok(Some(oauth_tok)) = state.store.verify_oauth_access_token(token, now) {
+    } else if let Ok(Some(oauth_tok)) =
+        state.with_store(|store| store.verify_oauth_access_token(token, now))
+    {
         oauth_tok
             .scopes
             .iter()
@@ -111,6 +115,21 @@ async fn handle_mcp(
             .collect()
     } else {
         return unauthorized_mcp_response(&state, "unauthorized MCP token");
+    };
+
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(bytes) => bytes,
+        Err(err) => return err.into_response(),
+    };
+    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(JsonRpcResponse::err(None, -32700, "invalid JSON-RPC body")),
+            )
+                .into_response();
+        }
     };
 
     if req.jsonrpc != "2.0" {
@@ -146,7 +165,43 @@ async fn handle_mcp(
         ),
         "ping" => JsonRpcResponse::ok(req.id, json!({})),
         "tools/list" => JsonRpcResponse::ok(req.id, json!({ "tools": tool_definitions() })),
-        "tools/call" => dispatch_tool_call(&state, req.id, req.params, &granted_scopes, now),
+        "tools/call" => {
+            let needs_render = matches!(
+                req.params.get("name").and_then(Value::as_str),
+                Some(
+                    "vellum_preview_screen"
+                        | "vellum_upsert_screen"
+                        | "vellum_push_data"
+                        | "vellum_rollback_screen"
+                )
+            );
+            let permit = if needs_render {
+                match state.render_semaphore.clone().acquire_owned().await {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(JsonRpcResponse::err(req.id, -32000, "renderer unavailable")),
+                        )
+                            .into_response();
+                    }
+                }
+            } else {
+                None
+            };
+            let state_bg = Arc::clone(&state);
+            let id = req.id;
+            let params = req.params;
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                dispatch_tool_call(&state_bg, id, params, &granted_scopes, now)
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => JsonRpcResponse::err(None, -32603, "internal tool worker error"),
+            }
+        }
         other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {other}")),
     };
 
@@ -517,6 +572,7 @@ fn tool_delete_screen(state: &AppState, args: &Value) -> Result<Value, String> {
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
     state.store.delete_screen(slug, force).map_err(store_err)?;
     state.refresh_active_alert_metrics(Utc::now());
+    state.sweep_stale_pngs(300);
     Ok(text_json_result(&json!({
         "deleted": slug,
         "force": force,
@@ -926,7 +982,16 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn store_err(err: StoreError) -> String {
-    err.to_string()
+    match err {
+        StoreError::NotFound(m)
+        | StoreError::Conflict(m)
+        | StoreError::Unauthorized(m)
+        | StoreError::InvalidInput(m) => m,
+        other => {
+            tracing::error!(error = %other, "internal store error in MCP tool");
+            "internal storage error".to_owned()
+        }
+    }
 }
 
 fn tool_definitions() -> Vec<Value> {

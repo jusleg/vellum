@@ -1388,3 +1388,73 @@ fn model_replay_tla_scheduler_traces() {
         }
     }
 }
+
+#[test]
+fn model_weather_and_webhooks_preserve_history_and_respect_repurposed_screens() {
+    let store = Store::open_in_memory().unwrap();
+    let now = base_time();
+    let mut input = sample_screen_input("weather", "{}", "{}", false);
+    input.kind = ScreenKind::Preset;
+    input.preset_name = Some("weather".into());
+    let screen = store.upsert_screen(input, now).unwrap();
+    for i in 0..100 {
+        let data = format!(r#"{{"temperature":{i}}}"#);
+        let update = store
+            .apply_webhook_push_if_preset("weather", "weather", &data, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.screen.current_revision, 1);
+        let push = store.apply_webhook_push("weather", &data, now).unwrap();
+        assert_eq!(push.screen.content_hash, update.screen.content_hash);
+    }
+    assert_eq!(store.list_revisions(&screen.id, 100).unwrap().len(), 1);
+    for _ in 0..52 {
+        store
+            .upsert_screen(sample_screen_input("weather", "{}", "{}", false), now)
+            .unwrap();
+    }
+    assert!(
+        store
+            .apply_webhook_push_if_preset("weather", "weather", r#"{"temp":1}"#, now)
+            .unwrap()
+            .is_none()
+    );
+    let rows = store.list_revisions(&screen.id, 100).unwrap();
+    assert_eq!(rows.len(), 50);
+    assert_eq!((rows[0].revision, rows[49].revision), (53, 4));
+}
+
+#[test]
+fn model_capacity_preserves_in_flight_logins_and_new_clients() {
+    let store = Store::open_in_memory().unwrap();
+    let now = base_time();
+    for i in 0..=256 {
+        let result = store.insert_pending_auth(
+            &format!("login-{i}"),
+            "nonce",
+            "verifier",
+            "/",
+            now + Duration::minutes(10),
+            now,
+        );
+        assert_eq!(result.is_ok(), i < 256);
+    }
+    assert!(
+        store
+            .consume_pending_auth("login-0", now)
+            .unwrap()
+            .is_some()
+    );
+    let urls = ["https://example.com/callback".to_owned()];
+    for i in 0..=64 {
+        assert_eq!(
+            store
+                .register_oauth_client(&format!("client-{i}"), &urls, now)
+                .is_ok(),
+            i < 64
+        );
+    }
+    store
+        .register_oauth_client("later", &urls, now + Duration::minutes(16))
+        .unwrap();
+}

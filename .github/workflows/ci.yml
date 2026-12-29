@@ -19,6 +19,7 @@ jobs:
   rust-verify:
     name: Rust Verify (fmt, clippy, tests, models, goldens)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,6 +46,7 @@ jobs:
   tla-verify:
     name: TLA+ Model Check (Scheduler)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,6 +89,7 @@ jobs:
             mkdir -p .artifacts
             curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar" -o .artifacts/tla2tools.jar
           fi
+          echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  .artifacts/tla2tools.jar" | sha256sum -c -
       - name: Run TLC on Scheduler.tla
         if: steps.spec.outputs.run == 'true'
         run: |
@@ -111,6 +114,7 @@ jobs:
     needs: [rust-verify, tla-verify]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require all applicable checks
         run: |

@@ -71,6 +71,17 @@ impl ServerConfig {
             other => anyhow::bail!("invalid VELLUM_AUTH_MODE '{other}': expected 'oidc' or 'none'"),
         };
 
+        // Fail closed if `VELLUM_AUTH_MODE=none` is configured on a non-loopback listener
+        // unless the operator explicitly opts in via `VELLUM_ALLOW_UNSAFE_NO_AUTH_BIND=true`.
+        if auth_mode == AuthMode::None
+            && !bind_addr.ip().is_loopback()
+            && !env_bool("VELLUM_ALLOW_UNSAFE_NO_AUTH_BIND", false)
+        {
+            anyhow::bail!(
+                "refusing to start with VELLUM_AUTH_MODE=none on non-loopback VELLUM_BIND_ADDR ({bind_addr}); bind to 127.0.0.1:2300 or set VELLUM_ALLOW_UNSAFE_NO_AUTH_BIND=true"
+            );
+        }
+
         let oidc = if auth_mode == AuthMode::Oidc {
             let issuer_url = std::env::var("OIDC_ISSUER_URL")
                 .ok()
@@ -112,10 +123,12 @@ impl ServerConfig {
         let weather = match (
             std::env::var("WEATHER_LATITUDE")
                 .ok()
-                .and_then(|v| v.parse::<f64>().ok()),
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v)),
             std::env::var("WEATHER_LONGITUDE")
                 .ok()
-                .and_then(|v| v.parse::<f64>().ok()),
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v)),
         ) {
             (Some(latitude), Some(longitude)) => Some(WeatherConfig {
                 latitude,
@@ -125,7 +138,7 @@ impl ServerConfig {
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(30)
-                    .max(5),
+                    .clamp(5, 1_440),
             }),
             _ => None,
         };

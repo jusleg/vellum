@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
 use vellum_core::error::CoreError;
@@ -55,6 +57,47 @@ impl PngCache {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(CacheReadError::Io(e)),
         }
+    }
+
+    /// Removes unreferenced `<sha256>.png` files older than `min_age_secs` from the cache
+    /// directory. Pass `min_age_secs = 0` during startup or explicit screen deletion.
+    pub fn sweep_unreferenced(
+        &self,
+        live_hashes: &HashSet<String>,
+        min_age_secs: u64,
+    ) -> io::Result<usize> {
+        let mut removed = 0usize;
+        let min_age = Duration::from_secs(min_age_secs);
+        let now = SystemTime::now();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if validate_screen_filename(name).is_err() {
+                continue;
+            }
+            let stem = name.trim_end_matches(".png");
+            if live_hashes.contains(stem) {
+                continue;
+            }
+            if min_age_secs > 0
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && let Ok(age) = now.duration_since(modified)
+                && age < min_age
+            {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
 

@@ -573,4 +573,34 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
         .await
         .unwrap();
     assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+
+    // 10. Explicit unrecognized scope MUST redirect with error=invalid_scope (not default fallback)
+    let bad_scope = client
+        .get(format!(
+            "{}/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={callback}&code_challenge={challenge}&code_challenge_method=S256&scope=mcp:read%20unknown:scope&state=bad-sc",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_scope.status(), StatusCode::SEE_OTHER);
+    let bad_sc_params = parse_query_params(bad_scope.headers()["location"].to_str().unwrap());
+    assert_eq!(
+        bad_sc_params.get("error").map(String::as_str),
+        Some("invalid_scope")
+    );
+    assert_eq!(
+        bad_sc_params.get("state").map(String::as_str),
+        Some("bad-sc")
+    );
+
+    // 11. Unauthenticated POST /mcp with malformed JSON MUST return 401 before JSON parsing
+    let unauth_bad_json = client
+        .post(format!("{}/mcp", srv.base_url))
+        .header("content-type", "application/json")
+        .body("{not-valid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_bad_json.status(), StatusCode::UNAUTHORIZED);
 }
