@@ -9,18 +9,66 @@ on:
 permissions: {}
 
 jobs:
+  binaries:
+    name: Build Linux Release Binaries
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    # Build inside Debian 12 (bookworm, glibc 2.36) so dynamically linked binaries
+    # run cleanly on Debian 12 Proxmox LXCs and gcr.io/distroless/cc-debian12:nonroot.
+    container:
+      image: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked -p vellum-server
+          cp target/release/vellum-server "vellum-server-${{ matrix.target }}"
+          chmod 0755 "vellum-server-${{ matrix.target }}"
+          ./"vellum-server-${{ matrix.target }}" --version
+          sha256sum "vellum-server-${{ matrix.target }}" > "vellum-server-${{ matrix.target }}.sha256"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vellum-server-${{ matrix.target }}
+          path: |
+            vellum-server-${{ matrix.target }}
+            vellum-server-${{ matrix.target }}.sha256
+
   docker:
-    name: Build & Push Multi-Arch Docker Image
+    name: Package & Push Multi-Arch Docker Image
+    needs: [binaries]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - name: Download native binary artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vellum-server-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and prepare Buildx context
+        run: |
+          (cd dist && sha256sum -c *.sha256)
+          cp dist/vellum-server-x86_64-unknown-linux-gnu dist/vellum-server-amd64
+          cp dist/vellum-server-aarch64-unknown-linux-gnu dist/vellum-server-arm64
+          chmod 0755 dist/vellum-server-amd64 dist/vellum-server-arm64
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -43,49 +91,15 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
-      - name: Build and push linux/amd64 & linux/arm64
+      - name: Package and push linux/amd64 & linux/arm64
         uses: docker/build-push-action@v7
         with:
-          context: .
-          file: deploy/Dockerfile
+          context: dist
+          file: deploy/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-  binaries:
-    name: Build Linux Release Binaries
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.runner }}
-    # Build inside Debian 12 (bookworm, glibc 2.36) so dynamically linked binaries
-    # run cleanly on Debian 12 Proxmox LXCs and newer Linux distros.
-    container:
-      image: rust:1-bookworm
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Build release binary
-        run: |
-          cargo build --release --locked -p vellum-server
-          cp target/release/vellum-server "vellum-server-${{ matrix.target }}"
-          sha256sum "vellum-server-${{ matrix.target }}" > "vellum-server-${{ matrix.target }}.sha256"
-
-      - name: Upload binary artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: vellum-server-${{ matrix.target }}
-          path: |
-            vellum-server-${{ matrix.target }}
-            vellum-server-${{ matrix.target }}.sha256
 
   publish-release:
     name: Publish GitHub Release

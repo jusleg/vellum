@@ -1523,3 +1523,166 @@ fn model_named_sources_share_live_values_across_revisions() {
         4
     );
 }
+
+#[test]
+fn model_polled_sources_schedule_redact_headers_and_preserve_data_on_error() {
+    use crate::{PollConfig, PollPatch};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let store = Store::open_in_memory().unwrap();
+    let now = base_time();
+
+    // Validation rejects bad schemes, credentials in URL, out-of-range intervals, and forbidden headers.
+    assert!(
+        store
+            .upsert_source_with_poll(
+                "weather.local",
+                Some(3600),
+                PollPatch::Set(PollConfig {
+                    url: "ftp://example.com/data".into(),
+                    interval_secs: 300,
+                    headers: None,
+                }),
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .upsert_source_with_poll(
+                "weather.local",
+                Some(3600),
+                PollPatch::Set(PollConfig {
+                    url: "https://user:pass@api.example.com/data".into(),
+                    interval_secs: 300,
+                    headers: None,
+                }),
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .upsert_source_with_poll(
+                "weather.local",
+                Some(3600),
+                PollPatch::Set(PollConfig {
+                    url: "https://api.example.com/data".into(),
+                    interval_secs: 10,
+                    headers: None,
+                }),
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .upsert_source_with_poll(
+                "weather.local",
+                Some(3600),
+                PollPatch::Set(PollConfig {
+                    url: "https://api.example.com/data".into(),
+                    interval_secs: 300,
+                    headers: Some(BTreeMap::from([("Host".into(), "evil.test".into())])),
+                }),
+            )
+            .is_err()
+    );
+
+    // Configure valid polled source with write-only secret header.
+    store
+        .upsert_source_with_poll(
+            "weather.local",
+            Some(3600),
+            PollPatch::Set(PollConfig {
+                url: "https://api.open-meteo.com/v1/forecast?latitude=45.5&longitude=-73.5".into(),
+                interval_secs: 1800,
+                headers: Some(BTreeMap::from([(
+                    "X-Api-Key".into(),
+                    "super-secret-value".into(),
+                )])),
+            }),
+        )
+        .unwrap();
+
+    // Newly configured polled source is immediately due and redacts header values in SourceInfo.
+    let due = store.list_due_poll_sources(now, 10).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].name, "weather.local");
+    assert_eq!(
+        due[0].headers.get("X-Api-Key").map(String::as_str),
+        Some("super-secret-value")
+    );
+    let (info, _) = store.get_source("weather.local", now).unwrap();
+    assert_eq!(info.poll_header_names, vec!["X-Api-Key".to_owned()]);
+    assert!(
+        !serde_json::to_string(&info)
+            .unwrap()
+            .contains("super-secret-value")
+    );
+
+    // Updating URL/interval with headers: None preserves existing headers.
+    store
+        .upsert_source_with_poll(
+            "weather.local",
+            Some(3600),
+            PollPatch::Set(PollConfig {
+                url: "https://api.open-meteo.com/v1/forecast?latitude=45.45&longitude=-73.29"
+                    .into(),
+                interval_secs: 900,
+                headers: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get_poll_job("weather.local")
+            .unwrap()
+            .unwrap()
+            .headers
+            .get("X-Api-Key")
+            .map(String::as_str),
+        Some("super-secret-value")
+    );
+
+    // Record poll success schedules next_poll_at and removes from immediate due queue.
+    let next = now + Duration::seconds(900);
+    assert!(
+        store
+            .record_poll_success("weather.local", &json!({"temp": 21.5}), now, next)
+            .unwrap()
+    );
+    assert!(
+        store
+            .list_due_poll_sources(now + Duration::seconds(10), 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.list_due_poll_sources(next, 10).unwrap().len(), 1);
+
+    // Poll error records last_poll_error while keeping last good data intact.
+    let next2 = next + Duration::seconds(900);
+    assert!(
+        store
+            .record_poll_error("weather.local", "HTTP 502 Bad Gateway", next, next2)
+            .unwrap()
+    );
+    let (info_err, data_err) = store.get_source("weather.local", next).unwrap();
+    assert_eq!(
+        info_err.last_poll_error.as_deref(),
+        Some("HTTP 502 Bad Gateway")
+    );
+    assert_eq!(data_err, json!({"temp": 21.5}));
+
+    // PollPatch::Keep preserves poll config when updating stale_after_secs.
+    store.upsert_source("weather.local", Some(7200)).unwrap();
+    assert!(store.get_poll_job("weather.local").unwrap().is_some());
+
+    // PollPatch::Clear disables polling and wipes headers while keeping live data.
+    store
+        .upsert_source_with_poll("weather.local", Some(7200), PollPatch::Clear)
+        .unwrap();
+    assert!(store.get_poll_job("weather.local").unwrap().is_none());
+    let (info_cleared, data_cleared) = store.get_source("weather.local", next).unwrap();
+    assert!(info_cleared.poll_url.is_none());
+    assert!(info_cleared.poll_header_names.is_empty());
+    assert_eq!(data_cleared, json!({"temp": 21.5}));
+}

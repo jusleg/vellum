@@ -42,6 +42,7 @@ Start with the guide matching the user's current step. For a fresh install, foll
 | `VELLUM_TIMEZONE` | `UTC` | Default IANA timezone (e.g. `America/New_York`) for playlists and quiet hours |
 | `VELLUM_AUTH_MODE` | `oidc` | `oidc` (production) or `none` (local dev only) |
 | `VELLUM_ALLOW_DEVICE_SETUP` | `false` | Enables `GET /api/setup` self-registration when `true` |
+| `VELLUM_ALLOW_PRIVATE_POLL_URLS` | `false` | Allows polled named sources to fetch RFC1918/Tailscale LAN URLs (loopback & cloud metadata stay blocked) |
 
 ## Quick Health Verification
 

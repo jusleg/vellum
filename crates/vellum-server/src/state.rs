@@ -5,7 +5,7 @@ use std::time::{Duration as StdDuration, Instant};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use vellum_core::dsl::ScreenDoc;
 use vellum_core::types::{
     AlertPin, AlertSeverity, BitDepth, DitherMode, RenderTarget, RevisionAuthor, Screen, ScreenKind,
@@ -68,6 +68,8 @@ pub struct AppState {
     pub oidc: OidcRuntime,
     /// Bounded concurrency limiter for CPU-intensive rendering work.
     pub render_semaphore: Arc<Semaphore>,
+    /// Wakes the background source poller immediately when a polled source is created/updated.
+    pub poller_notify: Arc<Notify>,
     /// In-memory per-endpoint rate limiter for unauthenticated auth/DCR/setup routes.
     pub rate_limiter: Arc<RateLimiter>,
     /// Per-process CSRF secret used only when `VELLUM_AUTH_MODE=none`.
@@ -90,6 +92,7 @@ impl AppState {
             metrics,
             oidc: OidcRuntime::new(),
             render_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RENDERS)),
+            poller_notify: Arc::new(Notify::new()),
             rate_limiter: Arc::new(RateLimiter::default()),
             dev_csrf_token: generate_secret_token("vlm_csrf_"),
         }

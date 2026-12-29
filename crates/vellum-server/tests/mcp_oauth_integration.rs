@@ -47,11 +47,12 @@ async fn spawn_oauth_server() -> OAuthTestServer {
         data_dir: temp_dir.clone(),
         timezone: "UTC".to_owned(),
         allow_device_setup: false,
+        allow_private_poll_urls: false,
+        allow_loopback_poll_urls: false,
         low_battery_volts: 3.45,
         critical_battery_volts: 3.30,
         auth_mode: AuthMode::None,
         oidc: None,
-        weather: None,
     };
 
     let store = Store::open_in_memory().unwrap();
@@ -403,6 +404,7 @@ async fn mcp_oauth_2_1_discovery_dcr_pkce_consent_scopes_refresh_and_revoke() {
     for tool in [
         "vellum_upsert_source",
         "vellum_push_source",
+        "vellum_poll_source",
         "vellum_delete_source",
     ] {
         let denied:Value=client.post(format!("{}/mcp",srv.base_url)).bearer_auth(&access_token)

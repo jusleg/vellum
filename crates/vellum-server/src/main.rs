@@ -10,9 +10,9 @@ use vellum_render::Renderer;
 use vellum_server::cache::PngCache;
 use vellum_server::config::ServerConfig;
 use vellum_server::metrics::{Metrics, metrics_router};
+use vellum_server::poller::spawn_source_poller;
 use vellum_server::routes::app_router;
 use vellum_server::state::AppState;
-use vellum_server::weather::spawn_weather_poller;
 use vellum_store::Store;
 
 fn main() -> anyhow::Result<()> {
@@ -77,7 +77,6 @@ async fn run_server() -> anyhow::Result<()> {
     let renderer = Renderer::new();
     let metrics = Arc::new(Metrics::new());
 
-    let weather_cfg = config.weather.clone();
     let bind_addr = config.bind_addr;
     let metrics_addr = config.metrics_bind_addr;
 
@@ -106,14 +105,7 @@ async fn run_server() -> anyhow::Result<()> {
         });
     }
 
-    if let Some(wcfg) = weather_cfg {
-        tracing::info!(
-            location = %wcfg.location_name,
-            poll_minutes = wcfg.poll_minutes,
-            "starting Open-Meteo weather poller"
-        );
-        let _poller = spawn_weather_poller(Arc::clone(&state), wcfg);
-    }
+    let _poller = spawn_source_poller(Arc::clone(&state));
 
     let app_listener = TcpListener::bind(bind_addr).await?;
     let metrics_listener = TcpListener::bind(metrics_addr).await?;

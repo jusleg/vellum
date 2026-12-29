@@ -161,7 +161,7 @@ Supported block primitives:
 ### Built-in Screen Presets (v1)
 1. **`homelab-command`** (webhook-fed JSON → DSL)
 2. **`infra-containers`** (webhook-fed JSON → DSL, 3-host strip + top-8 containers)
-3. **`weather`** (built-in Open-Meteo poller for configurable lat/lon/timezone → DSL)
+3. **`weather`** (weather preset fed via webhook or Open-Meteo JSON → DSL)
 4. **`alert-pin`** (high-contrast inverted alert screen rendered automatically when an alert is active)
 
 ---
@@ -260,7 +260,7 @@ Screen revisions preserve bindings. Rollback uses current readings and fails if 
 
 ### Live data and history
 
-Keep the newest 50 snapshots per screen on revision writes and the newest 2,000 telemetry rows per device on insert. Revision numbers continue increasing after pruning. Rollback restores both definition and captured data. Webhooks replace the entire live payload. The optional Open-Meteo poller updates only the built-in weather preset at slug `weather`. Presets consume the payload, while DSL, SVG and raster screens render their definition. Cache cleanup periodically removes stale render mappings and unreferenced PNGs.
+Keep the newest 50 snapshots per screen on revision writes and the newest 2,000 telemetry rows per device on insert. Revision numbers continue increasing after pruning. Rollback restores both definition and captured data. Webhooks and polled named sources replace the live payload in place without appending screen revisions. Polled sources run on a background scheduler (`60..=86400` s intervals) with SSRF IP validation (blocking loopback and link-local/metadata unconditionally, and RFC1918/CGNAT/ULA unless `VELLUM_ALLOW_PRIVATE_POLL_URLS=true`), DNS-pinned requests, no redirects, and a 128 KiB JSON response cap. Presets consume the payload, while DSL, SVG and raster screens render their definition. Cache cleanup periodically removes stale render mappings and unreferenced PNGs.
 
 ## 9. Generic OIDC & Embedded Admin UI
 

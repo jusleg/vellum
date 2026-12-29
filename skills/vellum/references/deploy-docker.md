@@ -94,18 +94,18 @@ Then set `image: vellum:local` in your `compose.yaml` (or uncomment the `build:`
   - Platform HTTP check against `GET /up` on port `2300`.
 - Ensure `VELLUM_PUBLIC_BASE_URL` starts with `https://` when behind TLS so Vellum sets `Secure` session cookies and advertises HTTPS URLs in OIDC and MCP OAuth 2.1 metadata.
 
-## 4. Optional Built-in Weather Poller
+## 4. Polled Data Sources & SSRF Policy
 
-Set `WEATHER_LATITUDE` and `WEATHER_LONGITUDE` to enable background Open-Meteo polling for the built-in `weather` preset screen (no API key required; minimum `WEATHER_POLL_MINUTES` is `5`):
+Any named data source can poll an HTTP/HTTPS JSON endpoint automatically (`poll_url` + `poll_interval_secs` via `vellum_upsert_source` — e.g. Open-Meteo for weather, public transit APIs, or JSON status feeds).
+
+- By default, Vellum blocks private RFC1918 / Tailscale CGNAT / IPv6 ULA targets, redirects, loopback (`127.0.0.0/8`, `::1`), and link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`).
+- To let polled sources fetch local homelab endpoints (such as Home Assistant or Prometheus on your LAN), opt in explicitly:
 
 ```env
-WEATHER_LATITUDE=40.71
-WEATHER_LONGITUDE=-74.01
-WEATHER_LOCATION_NAME=Example City
-WEATHER_POLL_MINUTES=30
+VELLUM_ALLOW_PRIVATE_POLL_URLS=true
 ```
 
-Omit latitude/longitude to disable polling.
+Loopback and link-local/cloud metadata addresses remain blocked unconditionally. See `references/mcp-and-webhooks.md` for an Open-Meteo polling example.
 
 ## 5. Prometheus & Grafana
 

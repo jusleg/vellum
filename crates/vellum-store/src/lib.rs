@@ -13,10 +13,12 @@ pub use auth::{
 pub use error::StoreError;
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use store::{
-    BatteryTelemetryOutcome, DEFAULT_DEVICE_LOG_RING_SIZE, DeviceLogEntry, PlaylistWithItems,
-    RegisterDeviceInput, RegisteredDevice, ScreenRenderRecord, SetPlaylistInput,
-    SetPlaylistItemInput, Store, TelemetryInput, UpdateDeviceSettingsInput, UpsertAlertPinInput,
-    UpsertScreenInput, WakeResult, WebhookAlertAction, WebhookPushResult,
+    BatteryTelemetryOutcome, DEFAULT_DEVICE_LOG_RING_SIZE, DeviceLogEntry, MAX_POLL_INTERVAL_SECS,
+    MIN_POLL_INTERVAL_SECS, PlaylistWithItems, PollConfig, PollJob, PollPatch, RegisterDeviceInput,
+    RegisteredDevice, ScreenRenderRecord, SetPlaylistInput, SetPlaylistItemInput, SourceInfo,
+    Store, TelemetryInput, UpdateDeviceSettingsInput, UpsertAlertPinInput, UpsertScreenInput,
+    WakeResult, WebhookAlertAction, WebhookPushResult, validate_poll_headers,
+    validate_poll_url_syntax,
 };
 pub use vellum_core::{DEFAULT_HEIGHT, DEFAULT_WIDTH};
 

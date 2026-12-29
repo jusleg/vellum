@@ -57,11 +57,12 @@ async fn spawn_test_server(allow_device_setup: bool) -> TestHarness {
         data_dir: temp_dir.clone(),
         timezone: "UTC".to_owned(),
         allow_device_setup,
+        allow_private_poll_urls: false,
+        allow_loopback_poll_urls: false,
         low_battery_volts: 3.45,
         critical_battery_volts: 3.30,
         auth_mode: AuthMode::None,
         oidc: None,
-        weather: None,
     };
 
     let store = Store::open_in_memory().unwrap();
