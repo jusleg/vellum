@@ -1,5 +1,8 @@
 mod sources;
-pub use sources::SourceInfo;
+pub use sources::{
+    MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS, PollConfig, PollJob, PollPatch, SourceInfo,
+    validate_poll_headers, validate_poll_url_syntax,
+};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;

@@ -310,9 +310,22 @@ const MIGRATIONS: &[Migration] = &[
         DROP TABLE old_tokens;
         "#,
     },
+    Migration {
+        version: 6,
+        name: "0006_source_polling",
+        sql: r#"
+        ALTER TABLE sources ADD COLUMN poll_url TEXT;
+        ALTER TABLE sources ADD COLUMN poll_interval_secs INTEGER;
+        ALTER TABLE sources ADD COLUMN poll_headers_json TEXT;
+        ALTER TABLE sources ADD COLUMN last_polled_at TEXT;
+        ALTER TABLE sources ADD COLUMN last_poll_error TEXT;
+        ALTER TABLE sources ADD COLUMN next_poll_at TEXT;
+        CREATE INDEX idx_sources_next_poll ON sources (next_poll_at) WHERE poll_url IS NOT NULL;
+        "#,
+    },
 ];
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(

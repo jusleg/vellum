@@ -18,15 +18,6 @@ pub struct OidcConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct WeatherConfig {
-    pub latitude: f64,
-    pub longitude: f64,
-    pub location_name: String,
-    pub poll_minutes: u64,
-    pub source: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub metrics_bind_addr: SocketAddr,
@@ -35,11 +26,13 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub timezone: String,
     pub allow_device_setup: bool,
+    pub allow_private_poll_urls: bool,
+    /// Internal test-only toggle (never populated from environment variables).
+    pub allow_loopback_poll_urls: bool,
     pub low_battery_volts: f64,
     pub critical_battery_volts: f64,
     pub auth_mode: AuthMode,
     pub oidc: Option<OidcConfig>,
-    pub weather: Option<WeatherConfig>,
 }
 
 impl ServerConfig {
@@ -57,6 +50,7 @@ impl ServerConfig {
         let data_dir = PathBuf::from(env_or("VELLUM_DATA_DIR", "./data"));
         let timezone = env_or("VELLUM_TIMEZONE", "UTC");
         let allow_device_setup = env_bool("VELLUM_ALLOW_DEVICE_SETUP", false);
+        let allow_private_poll_urls = env_bool("VELLUM_ALLOW_PRIVATE_POLL_URLS", false);
         let low_battery_volts = env_f64("VELLUM_LOW_BATTERY_VOLTS", DEFAULT_LOW_BATTERY_VOLTS);
         let critical_battery_volts = env_f64(
             "VELLUM_CRITICAL_BATTERY_VOLTS",
@@ -121,35 +115,6 @@ impl ServerConfig {
             None
         };
 
-        let weather = match (
-            std::env::var("WEATHER_LATITUDE")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v)),
-            std::env::var("WEATHER_LONGITUDE")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v)),
-        ) {
-            (Some(latitude), Some(longitude)) => Some(WeatherConfig {
-                latitude,
-                longitude,
-                source: std::env::var("WEATHER_SOURCE")
-                    .ok()
-                    .filter(|v| !v.is_empty()),
-                location_name: env_or("WEATHER_LOCATION_NAME", "Local Weather"),
-                poll_minutes: std::env::var("WEATHER_POLL_MINUTES")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(30)
-                    .clamp(5, 1_440),
-            }),
-            _ => None,
-        };
-
-        if let Some(name) = weather.as_ref().and_then(|w| w.source.as_deref()) {
-            vellum_core::bindings::validate_source_name(name)?;
-        }
         Ok(Self {
             bind_addr,
             metrics_bind_addr,
@@ -158,11 +123,12 @@ impl ServerConfig {
             data_dir,
             timezone,
             allow_device_setup,
+            allow_private_poll_urls,
+            allow_loopback_poll_urls: false,
             low_battery_volts,
             critical_battery_volts,
             auth_mode,
             oidc,
-            weather,
         })
     }
 

@@ -32,10 +32,11 @@ Vellum implements RFC 9728 (`/.well-known/oauth-protected-resource`), RFC 8414 (
 | `vellum_get_screen` | `mcp:read` | Fetch a screen's `definition_json`, `data_json`, settings, and recent revision history |
 | `vellum_preview_screen` | `mcp:read` | **Dry-run** validate and render DSL, SVG, image, or preset; returns inline base64 PNG |
 | `vellum_upsert_screen` | `mcp:write` | Save a screen (`dsl`, `svg`, `image`, or `preset`), append a revision, and render PNG |
-| `vellum_list_sources` | `mcp:read` | List names, freshness, last update time and screen counts |
-| `vellum_get_source` | `mcp:read` | Get metadata, latest JSON and an inferred schema for a name |
-| `vellum_upsert_source` | `mcp:write` | Create a name or set its expiry without changing the reading |
+| `vellum_list_sources` | `mcp:read` | List names, freshness, polling config/status, last update time and screen counts |
+| `vellum_get_source` | `mcp:read` | Get metadata, polling status (header values redacted), latest JSON and inferred schema |
+| `vellum_upsert_source` | `mcp:write` | Create/configure a push or HTTP-polled source (`poll_url`, `poll_interval_secs`, write-only `poll_headers`) |
 | `vellum_push_source` | `mcp:write` | Replace one source's JSON without creating a screen revision |
+| `vellum_poll_source` | `mcp:write` | Immediately fetch a configured polled source's HTTP JSON endpoint and return status + schema |
 | `vellum_delete_source` | `mcp:delete` | Delete an unused source and revoke its tokens |
 | `vellum_push_data` | `mcp:write` | Update `data_json`, append a revision, and re-render immediately (presets only) |
 | `vellum_rollback_screen` | `mcp:write` | Non-destructively restore a prior revision's definition, data, kind, preset, dither & bit depth |
@@ -176,13 +177,24 @@ Example `preset` call (preview with `vellum_preview_screen` omitting `slug`/`tit
 }
 ```
 
-## Named sources
+## Named sources (push or HTTP polling)
 
-Create both sources before previewing the layout. Call `vellum_upsert_source` once with `{"name":"weather.local","stale_after_secs":3600}` and again with `{"name":"home.energy"}`. Omitting the interval or passing null disables expiry on that source.
+Create both sources before previewing the layout. A source can either **poll any HTTP/HTTPS JSON API automatically** (`poll_url` + `poll_interval_secs` from `60` to `86400` s, optional write-only `poll_headers`) or receive **pushed JSON** via MCP / a scoped `POST /api/sources/{name}` token.
 
-For Open-Meteo, set `WEATHER_LATITUDE`, `WEATHER_LONGITUDE` and `WEATHER_SOURCE=weather.local` in the server environment. The poller also updates the weather preset if present. For other APIs, schedule a script or Home Assistant automation to fetch the data and send only the fields you want to display.
+For Open-Meteo weather (no API key required), configure `weather.local` as a polled source via `vellum_upsert_source` and trigger the first fetch with `vellum_poll_source`:
 
-To test without a poller, call `vellum_push_source` with `{"name":"weather.local","data":{"current":{"temperature_2m":21}}}`. For the energy sender, open `/ui/tokens`, select the source scope and target `home.energy`. Store the token in `ENERGY_TOKEN` and send a reading.
+```json
+{
+  "name": "weather.local",
+  "stale_after_secs": 3600,
+  "poll_url": "https://api.open-meteo.com/v1/forecast?latitude=45.50&longitude=-73.57&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m&hourly=temperature_2m,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5&timezone=auto",
+  "poll_interval_secs": 1800
+}
+```
+
+Poller guardrails: DNS-pinned HTTP `GET` with redirects disabled, 15 s timeout, 128 KiB JSON response cap, `poll_headers` values redacted on read, and failed polls record `last_poll_error` while keeping the last known good payload intact. Private LAN URLs require `VELLUM_ALLOW_PRIVATE_POLL_URLS=true` (loopback and cloud metadata are always blocked). Pass `"poll_url": null` to disable polling on a source.
+
+For a push-only source like `home.energy`, call `vellum_upsert_source` with `{"name":"home.energy"}`, then push via `vellum_push_source` or create a `source`-scoped token on `/ui/tokens`:
 
 ```sh
 curl -fsS https://vellum.example.com/api/sources/home.energy \

@@ -28,13 +28,13 @@ Read the [pairing instructions](skills/vellum/references/trmnl-pairing.md) or ru
 
 ## Connect an agent
 
-Point your MCP client at `https://vellum.example.com/mcp` with your hostname. Sign in through OIDC and approve the permissions you need. Clients without OAuth can use a static MCP token from `/ui/tokens`. Static tokens grant access to all 17 tools.
+Point your MCP client at `https://vellum.example.com/mcp` with your hostname. Sign in through OIDC and approve the permissions you need. Clients without OAuth can use a static MCP token from `/ui/tokens`. Static tokens grant access to all 18 tools.
 
 > Preview a weather screen for my desk display. After I approve it, add it to the weekday playlist between 7 and 9 am.
 
 ## Combine live data on a screen
 
-A screen can show the temperature from `weather.local` and power use from `home.energy`. Create each source once with `vellum_upsert_source`. Push JSON through MCP or give each sender a token for its own `POST /api/sources/{name}` endpoint.
+A screen can show the temperature from `weather.local` and power use from `home.energy`. Create each source once with `vellum_upsert_source` — either **polled automatically** from any HTTP JSON API (`poll_url` + `poll_interval_secs`, e.g. Open-Meteo) or **pushed** via MCP / a scoped `POST /api/sources/{name}` webhook token.
 
 Each push replaces one source's latest reading. Every screen that uses it picks up the change on its next render. Rolling back a layout keeps the latest readings. Screens can bind text fields, sparkline/bar-chart arrays, or opt into bounded Liquid conditionals and loops (`definition.sources`). See the [two-source & Liquid examples](skills/vellum/references/mcp-and-webhooks.md#named-sources).
 

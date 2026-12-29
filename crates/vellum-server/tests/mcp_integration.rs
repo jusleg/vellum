@@ -36,6 +36,10 @@ impl Drop for McpTestHarness {
 }
 
 async fn spawn_mcp_server() -> McpTestHarness {
+    spawn_mcp_server_with_loopback_poll(false).await
+}
+
+async fn spawn_mcp_server_with_loopback_poll(allow_loopback_poll_urls: bool) -> McpTestHarness {
     let temp_dir = std::env::temp_dir().join(format!("vellum-mcp-it-{}", Uuid::new_v4()));
     let screens_dir = temp_dir.join("screens");
     std::fs::create_dir_all(&screens_dir).unwrap();
@@ -56,11 +60,12 @@ async fn spawn_mcp_server() -> McpTestHarness {
         data_dir: temp_dir.clone(),
         timezone: "UTC".to_owned(),
         allow_device_setup: false,
+        allow_private_poll_urls: false,
+        allow_loopback_poll_urls,
         low_battery_volts: 3.45,
         critical_battery_volts: 3.30,
         auth_mode: AuthMode::None,
         oidc: None,
-        weather: None,
     };
 
     let store = Store::open_in_memory().unwrap();
@@ -146,7 +151,7 @@ fn parse_tool_json(result: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn mcp_auth_handshake_and_all_seventeen_tools_listed() {
+async fn mcp_auth_handshake_and_all_eighteen_tools_listed() {
     let h = spawn_mcp_server().await;
     let now = Utc::now();
 
@@ -198,7 +203,7 @@ async fn mcp_auth_handshake_and_all_seventeen_tools_listed() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 17);
+    assert_eq!(names.len(), 18);
     for expected in [
         "vellum_list_screens",
         "vellum_get_screen",
@@ -216,6 +221,7 @@ async fn mcp_auth_handshake_and_all_seventeen_tools_listed() {
         "vellum_get_source",
         "vellum_upsert_source",
         "vellum_push_source",
+        "vellum_poll_source",
         "vellum_delete_source",
     ] {
         assert!(names.contains(&expected), "missing MCP tool: {expected}");
@@ -838,4 +844,183 @@ async fn mcp_liquid_chart_refreshes_without_revising_the_template() {
         .await;
     assert_ne!(cond_preview["isError"], Value::Bool(true));
     assert_eq!(parse_tool_json(&cond_preview)["dry_run"], true);
+}
+
+#[tokio::test]
+async fn mcp_polled_source_end_to_end_ssrf_headers_errors_and_liquid() {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Default strict harness blocks metadata, private LAN, and loopback poll URLs.
+    let strict = spawn_mcp_server().await;
+    for blocked_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://192.168.1.10/api/data",
+        "http://127.0.0.1:8080/data",
+        "http://localhost:8080/data",
+    ] {
+        let res = strict
+            .call_tool(
+                "vellum_upsert_source",
+                json!({
+                    "name": "blocked.test",
+                    "poll_url": blocked_url,
+                    "poll_interval_secs": 300
+                }),
+            )
+            .await;
+        assert_eq!(
+            res["isError"],
+            Value::Bool(true),
+            "expected SSRF block for {blocked_url}"
+        );
+    }
+
+    // 2. Boot a local mock upstream JSON API and a test server with loopback polling allowed.
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_clone = Arc::clone(&mode);
+    let upstream = Router::new().route(
+        "/weather",
+        get(move |headers: HeaderMap| {
+            let mode = Arc::clone(&mode_clone);
+            async move {
+                let key = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if key != "secret-poll-key" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "{\"error\":\"missing key\"}".to_owned(),
+                    );
+                }
+                match mode.load(Ordering::SeqCst) {
+                    0 => (
+                        StatusCode::OK,
+                        json!({
+                            "current": {"temperature_2m": 18.5, "condition": "clear"},
+                            "hourly": {"temperature_2m": [16.0, 18.5, 20.0]}
+                        })
+                        .to_string(),
+                    ),
+                    1 => (StatusCode::BAD_GATEWAY, "upstream unavailable".to_owned()),
+                    _ => (
+                        StatusCode::OK,
+                        format!("{{\"blob\":\"{}\"}}", "x".repeat(140 * 1024)),
+                    ),
+                }
+            }
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_handle = tokio::spawn(async move {
+        let _ = axum::serve(up_listener, upstream).await;
+    });
+
+    // Build harness with allow_loopback_poll_urls = true (test-only internal flag).
+    let h = spawn_mcp_server_with_loopback_poll(true).await;
+
+    let poll_url = format!("http://{up_addr}/weather");
+    let upserted = parse_tool_json(
+        &h.call_tool(
+            "vellum_upsert_source",
+            json!({
+                "name": "weather.local",
+                "stale_after_secs": 3600,
+                "poll_url": poll_url,
+                "poll_interval_secs": 1800,
+                "poll_headers": {"X-Api-Key": "secret-poll-key"}
+            }),
+        )
+        .await,
+    );
+    assert_eq!(upserted["poll_url"], poll_url);
+    assert_eq!(upserted["poll_interval_secs"], 1800);
+    assert_eq!(upserted["poll_header_names"], json!(["X-Api-Key"]));
+    assert!(!upserted.to_string().contains("secret-poll-key"));
+
+    // Immediate poll fetches JSON, sends header, and returns inferred schema.
+    let polled = parse_tool_json(
+        &h.call_tool("vellum_poll_source", json!({"name": "weather.local"}))
+            .await,
+    );
+    assert_eq!(polled["ok"], true);
+    assert_eq!(polled["schema"]["current"]["temperature_2m"], "number");
+
+    // Get source returns live polled JSON while keeping poll_headers redacted.
+    let fetched = parse_tool_json(
+        &h.call_tool("vellum_get_source", json!({"name": "weather.local"}))
+            .await,
+    );
+    assert_eq!(fetched["data"]["current"]["temperature_2m"], 18.5);
+    assert_eq!(fetched["poll_header_names"], json!(["X-Api-Key"]));
+    assert!(!fetched.to_string().contains("secret-poll-key"));
+
+    // Preview a DSL + Liquid screen bound directly to the polled source.
+    let preview = h
+        .call_tool(
+            "vellum_preview_screen",
+            json!({
+                "kind": "dsl",
+                "definition": {
+                    "sources": {"w": "weather.local"},
+                    "title": "Weather",
+                    "body": {
+                        "type": "metric_banner",
+                        "title": "{{ w.current.condition | capitalize }}",
+                        "value": "{{ w.current.temperature_2m | round }}",
+                        "unit": "C"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_ne!(preview["isError"], Value::Bool(true));
+
+    // Upstream HTTP 502 records last_poll_error without clobbering last good data.
+    mode.store(1, Ordering::SeqCst);
+    let failed = parse_tool_json(
+        &h.call_tool("vellum_poll_source", json!({"name": "weather.local"}))
+            .await,
+    );
+    assert_eq!(failed["ok"], false);
+    assert!(failed["error"].as_str().unwrap().contains("502"));
+    let after_err = parse_tool_json(
+        &h.call_tool("vellum_get_source", json!({"name": "weather.local"}))
+            .await,
+    );
+    assert_eq!(after_err["data"]["current"]["temperature_2m"], 18.5);
+    assert!(
+        after_err["last_poll_error"]
+            .as_str()
+            .unwrap()
+            .contains("502")
+    );
+
+    // Oversized >128 KiB upstream response is rejected cleanly.
+    mode.store(2, Ordering::SeqCst);
+    let oversized = parse_tool_json(
+        &h.call_tool("vellum_poll_source", json!({"name": "weather.local"}))
+            .await,
+    );
+    assert_eq!(oversized["ok"], false);
+    assert!(oversized["error"].as_str().unwrap().contains("limit"));
+
+    // Clearing poll_url disables polling while preserving last fetched JSON.
+    let cleared = parse_tool_json(
+        &h.call_tool(
+            "vellum_upsert_source",
+            json!({"name": "weather.local", "poll_url": null}),
+        )
+        .await,
+    );
+    assert!(cleared.get("poll_url").is_none());
+    let poll_after_clear = h
+        .call_tool("vellum_poll_source", json!({"name": "weather.local"}))
+        .await;
+    assert_eq!(poll_after_clear["isError"], Value::Bool(true));
+    up_handle.abort();
 }

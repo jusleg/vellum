@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -20,10 +21,12 @@ use vellum_core::types::{
 use vellum_core::{DAYS_MASK_ALL, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use vellum_render::RenderedPng;
 use vellum_store::{
-    SetPlaylistInput, SetPlaylistItemInput, StoreError, UpsertAlertPinInput, UpsertScreenInput,
+    MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS, PollConfig, PollPatch, SetPlaylistInput,
+    SetPlaylistItemInput, StoreError, UpsertAlertPinInput, UpsertScreenInput,
 };
 
 use crate::metrics::McpLabels;
+use crate::poller::{PollPolicy, poll_source_now, validate_poll_url_static};
 use crate::state::AppState;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -166,40 +169,44 @@ async fn handle_mcp(
         "ping" => JsonRpcResponse::ok(req.id, json!({})),
         "tools/list" => JsonRpcResponse::ok(req.id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
-            let needs_render = matches!(
-                req.params.get("name").and_then(Value::as_str),
-                Some(
-                    "vellum_preview_screen"
-                        | "vellum_upsert_screen"
-                        | "vellum_push_data"
-                        | "vellum_rollback_screen"
-                )
-            );
-            let permit = if needs_render {
-                match state.render_semaphore.clone().acquire_owned().await {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(JsonRpcResponse::err(req.id, -32000, "renderer unavailable")),
-                        )
-                            .into_response();
-                    }
-                }
+            if req.params.get("name").and_then(Value::as_str) == Some("vellum_poll_source") {
+                dispatch_poll_source_tool(&state, req.id, req.params, &granted_scopes, now).await
             } else {
-                None
-            };
-            let state_bg = Arc::clone(&state);
-            let id = req.id;
-            let params = req.params;
-            match tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                dispatch_tool_call(&state_bg, id, params, &granted_scopes, now)
-            })
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => JsonRpcResponse::err(None, -32603, "internal tool worker error"),
+                let needs_render = matches!(
+                    req.params.get("name").and_then(Value::as_str),
+                    Some(
+                        "vellum_preview_screen"
+                            | "vellum_upsert_screen"
+                            | "vellum_push_data"
+                            | "vellum_rollback_screen"
+                    )
+                );
+                let permit = if needs_render {
+                    match state.render_semaphore.clone().acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(JsonRpcResponse::err(req.id, -32000, "renderer unavailable")),
+                            )
+                                .into_response();
+                        }
+                    }
+                } else {
+                    None
+                };
+                let state_bg = Arc::clone(&state);
+                let id = req.id;
+                let params = req.params;
+                match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    dispatch_tool_call(&state_bg, id, params, &granted_scopes, now)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => JsonRpcResponse::err(None, -32603, "internal tool worker error"),
+                }
             }
         }
         other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {other}")),
@@ -232,6 +239,7 @@ fn required_scope_for_tool(tool_name: &str) -> Option<McpScope> {
         | "vellum_get_device_health" => Some(McpScope::Read),
         "vellum_upsert_source"
         | "vellum_push_source"
+        | "vellum_poll_source"
         | "vellum_upsert_screen"
         | "vellum_push_data"
         | "vellum_rollback_screen" => Some(McpScope::Write),
@@ -1202,13 +1210,18 @@ fn tool_definitions() -> Vec<Value> {
         ),
         (
             "vellum_upsert_source",
-            "Create or configure a source. Omit stale_after_secs or pass null to disable expiry. Keeps live data.",
+            "Create or configure a named source (push-only or HTTP JSON poller). Omit stale_after_secs or pass null to disable expiry. Set poll_url + poll_interval_secs (60-86400s) to poll automatically, or pass poll_url: null to disable polling. Keeps live data.",
             vec!["name"],
         ),
         (
             "vellum_push_source",
             "Replace one source's JSON (128 KiB max) without creating revisions.",
             vec!["name", "data"],
+        ),
+        (
+            "vellum_poll_source",
+            "Immediately fetch a configured polled source's HTTP JSON endpoint and return the poll result and inferred schema.",
+            vec!["name"],
         ),
         (
             "vellum_delete_source",
@@ -1218,11 +1231,27 @@ fn tool_definitions() -> Vec<Value> {
     ] {
         let mut properties = json!({});
         if !required.is_empty() {
-            properties["name"] = json!({"type":"string","minLength":1,"maxLength":64,"description":"Dot-separated lowercase source name, e.g. weather.montreal"});
+            properties["name"] = json!({"type":"string","minLength":1,"maxLength":64,"description":"Dot-separated lowercase source name, e.g. weather.local"});
         }
         if name == "vellum_upsert_source" {
             properties["stale_after_secs"] =
                 json!({"type":["integer","null"],"minimum":1,"maximum":4294967295u32});
+            properties["poll_url"] = json!({
+                "type": ["string", "null"],
+                "maxLength": 2048,
+                "description": "Optional HTTP/HTTPS JSON endpoint to poll automatically. Pass null to disable polling; omit to preserve existing polling config."
+            });
+            properties["poll_interval_secs"] = json!({
+                "type": ["integer", "null"],
+                "minimum": MIN_POLL_INTERVAL_SECS,
+                "maximum": MAX_POLL_INTERVAL_SECS,
+                "description": "Polling interval in seconds (60-86400). Required when poll_url is set."
+            });
+            properties["poll_headers"] = json!({
+                "type": ["object", "null"],
+                "additionalProperties": {"type": "string"},
+                "description": "Optional static HTTP headers for polling (write-only; values are redacted on reads). Omit to preserve existing headers; pass null or {} to clear."
+            });
         }
         if name == "vellum_push_source" {
             properties["data"] = json!({});
@@ -1295,8 +1324,16 @@ fn source_tool(
                 Some(Value::Null) | None => None,
                 v => parse_opt_u32(v, "stale_after_secs")?,
             };
-            store.upsert_source(name, ttl).map_err(store_err)?;
-            json!({"name":name,"stale_after_secs":ttl})
+            let poll_patch = parse_poll_patch(state, args)?;
+            let notify_poller = matches!(poll_patch, PollPatch::Set(_));
+            store
+                .upsert_source_with_poll(name, ttl, poll_patch)
+                .map_err(store_err)?;
+            if notify_poller {
+                state.poller_notify.notify_one();
+            }
+            let (info, _) = store.get_source(name, now).map_err(store_err)?;
+            json!(info)
         }
         "vellum_push_source" => {
             let data = args.get("data").ok_or("missing data")?;
@@ -1312,4 +1349,117 @@ fn source_tool(
         _ => unreachable!(),
     };
     Ok(text_json_result(&result))
+}
+
+fn parse_poll_patch(state: &AppState, args: &Value) -> Result<PollPatch, String> {
+    let has_interval = args.get("poll_interval_secs").is_some_and(|v| !v.is_null());
+    let has_headers = args.get("poll_headers").is_some_and(|v| !v.is_null());
+    match args.get("poll_url") {
+        None => {
+            if has_interval || has_headers {
+                return Err(
+                    "poll_url is required when setting poll_interval_secs or poll_headers".into(),
+                );
+            }
+            Ok(PollPatch::Keep)
+        }
+        Some(Value::Null) => {
+            if has_interval || has_headers {
+                return Err(
+                    "omit poll_interval_secs and poll_headers when disabling polling with poll_url: null"
+                        .into(),
+                );
+            }
+            Ok(PollPatch::Clear)
+        }
+        Some(Value::String(raw_url)) => {
+            let policy = PollPolicy::from_config(&state.config);
+            let url = validate_poll_url_static(raw_url, policy)?;
+            let interval_secs = parse_opt_u32(args.get("poll_interval_secs"), "poll_interval_secs")?
+                .ok_or_else(|| {
+                    format!(
+                        "poll_interval_secs ({MIN_POLL_INTERVAL_SECS}-{MAX_POLL_INTERVAL_SECS}) is required when poll_url is set"
+                    )
+                })?;
+            let headers = match args.get("poll_headers") {
+                None => None,
+                Some(Value::Null) => Some(BTreeMap::new()),
+                Some(Value::Object(obj)) => {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in obj {
+                        let Some(val) = v.as_str() else {
+                            return Err(format!("poll_headers['{k}'] must be a string"));
+                        };
+                        map.insert(k.clone(), val.to_owned());
+                    }
+                    Some(map)
+                }
+                Some(_) => return Err("poll_headers must be an object or null".into()),
+            };
+            Ok(PollPatch::Set(PollConfig {
+                url,
+                interval_secs,
+                headers,
+            }))
+        }
+        Some(_) => Err("poll_url must be a string or null".into()),
+    }
+}
+
+async fn dispatch_poll_source_tool(
+    state: &Arc<AppState>,
+    id: Option<Value>,
+    params: Value,
+    granted_scopes: &[McpScope],
+    now: DateTime<Utc>,
+) -> JsonRpcResponse {
+    const TOOL_NAME: &str = "vellum_poll_source";
+    if !granted_scopes.contains(&McpScope::Write) {
+        record_mcp_metric(state, TOOL_NAME, "forbidden");
+        return JsonRpcResponse::ok(
+            id,
+            json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": "insufficient scope: tool 'vellum_poll_source' requires 'mcp:write' (not granted on this OAuth token)"
+                }]
+            }),
+        );
+    }
+
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    let name = match required_str(&args, "name") {
+        Ok(name) => name.to_owned(),
+        Err(err) => {
+            record_mcp_metric(state, TOOL_NAME, "error");
+            return JsonRpcResponse::ok(
+                id,
+                json!({ "isError": true, "content": [{ "type": "text", "text": err }] }),
+            );
+        }
+    };
+
+    match poll_source_now(state, &name).await {
+        Ok(outcome) => {
+            let mut payload = json!(outcome);
+            if outcome.ok
+                && let Ok((_, data)) = state.with_store(|s| s.get_source(&name, now))
+            {
+                payload["schema"] = source_shape(&data, 0);
+            }
+            record_mcp_metric(state, TOOL_NAME, if outcome.ok { "ok" } else { "error" });
+            JsonRpcResponse::ok(id, text_json_result(&payload))
+        }
+        Err(err) => {
+            record_mcp_metric(state, TOOL_NAME, "error");
+            JsonRpcResponse::ok(
+                id,
+                json!({ "isError": true, "content": [{ "type": "text", "text": err }] }),
+            )
+        }
+    }
 }

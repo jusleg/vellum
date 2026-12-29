@@ -204,11 +204,12 @@ async fn spawn_ui_server(auth_mode: AuthMode, oidc: Option<OidcConfig>) -> UiTes
         data_dir: temp_dir.clone(),
         timezone: "UTC".to_owned(),
         allow_device_setup: false,
+        allow_private_poll_urls: false,
+        allow_loopback_poll_urls: false,
         low_battery_volts: 3.45,
         critical_battery_volts: 3.30,
         auth_mode,
         oidc,
-        weather: None,
     };
 
     let store = Store::open_in_memory().unwrap();

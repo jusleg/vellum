@@ -49,6 +49,8 @@ services:
       # Device safety defaults
       VELLUM_ALLOW_DEVICE_SETUP: "false"
       VELLUM_CRITICAL_BATTERY_VOLTS: "3.30"
+      # Allow polled named sources to fetch RFC1918/Tailscale LAN endpoints (still blocks loopback & cloud metadata)
+      VELLUM_ALLOW_PRIVATE_POLL_URLS: "false"
 
       # Generic OIDC (PKCE S256) — Pocket ID, Authentik, Authelia, Keycloak, etc.
       # Register callback URL: https://vellum.example.com/auth/callback
@@ -58,13 +60,6 @@ services:
       OIDC_CLIENT_ID: "${OIDC_CLIENT_ID}"
       OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET}"
       OIDC_ALLOWED_GROUPS: "admins"
-
-      # Optional built-in Open-Meteo weather preset (omit lat/lon to disable polling)
-      # WEATHER_LATITUDE: "40.71"
-      # WEATHER_LONGITUDE: "-74.01"
-      # WEATHER_LOCATION_NAME: "Example City"
-      # WEATHER_POLL_MINUTES: "30"
-      # WEATHER_SOURCE: "weather.local"  # Create this source first via MCP
     volumes:
       - vellum_data:/data
     healthcheck:
