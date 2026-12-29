@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -36,7 +36,7 @@ jobs:
         run: cargo test --workspace
       - name: Upload e-ink golden diffs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: eink-golden-diffs
           path: target/eink-diff/
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Check whether Scheduler.tla exists and scheduler/TLA files changed
@@ -72,13 +72,13 @@ jobs:
           fi
       - name: Setup pinned Java 21 (Temurin)
         if: steps.spec.outputs.run == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
       - name: Cache tla2tools.jar
         if: steps.spec.outputs.run == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .artifacts/tla2tools.jar
           key: tla2tools-v1.8.0
@@ -100,7 +100,7 @@ jobs:
             specs/tla/Scheduler.tla
       - name: Upload TLC counterexample on failure
         if: failure() && steps.spec.outputs.run == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tla-counterexample
           path: |
