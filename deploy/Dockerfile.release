@@ -1,0 +1,33 @@
+# Multi-arch release packaging Dockerfile used by .github/workflows/release.yml.
+# Packages native Debian 12 binaries built on x86_64 and arm64 runners into distroless
+# with zero QEMU emulation. For local source builds, use deploy/Dockerfile instead.
+
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS prep
+RUN mkdir -p /data && chown 65532:65532 /data
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.title="Vellum" \
+      org.opencontainers.image.description="Ultra-lightweight, AI-native TRMNL BYOS e-ink server written in Rust" \
+      org.opencontainers.image.licenses="MIT"
+
+WORKDIR /app
+
+COPY --chmod=0755 vellum-server-${TARGETARCH} /usr/local/bin/vellum-server
+COPY --from=prep --chown=65532:65532 /data /data
+
+ENV VELLUM_BIND_ADDR=0.0.0.0:2300 \
+    VELLUM_METRICS_BIND_ADDR=127.0.0.1:9102 \
+    VELLUM_DATA_DIR=/data \
+    RUST_LOG=info,vellum_server=info
+
+VOLUME ["/data"]
+
+EXPOSE 2300 9102
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/vellum-server", "--healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/vellum-server"]
